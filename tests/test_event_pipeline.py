@@ -148,3 +148,16 @@ def test_seed_only_hashed_when_set():
     base = LLMRequest(model="m", system="s", prompt="p", schema={})
     assert "seed" not in base.cache_payload()
     assert LLMRequest(model="m", system="s", prompt="p", schema={}, seed=0).prompt_hash != base.prompt_hash
+
+
+def test_expect_pairs_allow_extra_ignores_unrequested_pairs_only():
+    rows = [{"article_id": "1", "ticker": "NVDA"}, {"article_id": "1", "ticker": "META"},
+            {"article_id": "1", "ticker": "META"}]
+    expected = [("1", "NVDA")]
+    with pytest.raises(LLMValidationError, match="unexpected"):
+        expect_pairs(rows, expected, "results")
+    expect_pairs(rows, expected, "results", allow_extra=True)          # headline names Meta; article tagged NVDA only
+    with pytest.raises(LLMValidationError, match="missing"):
+        expect_pairs(rows[1:], expected, "results", allow_extra=True)
+    with pytest.raises(LLMValidationError, match="duplicated"):
+        expect_pairs(rows[:1] * 2, expected, "results", allow_extra=True)
