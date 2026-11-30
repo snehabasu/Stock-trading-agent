@@ -187,7 +187,10 @@ def triage(llm: LLMClient, items: Sequence[dict], universe: Sequence[str] = TICK
         for temp, seed in settings:
             request = build_triage_request(batch, universe, model, version, temp, seed)
             result = llm.generate_json(request, stage="triage",
-                                       validator=lambda d, e=expected: expect_pairs(d["results"], e, "results"))
+                                       validator=lambda d, e=expected: expect_pairs(d["results"], e, "results",
+                                                                                     allow_extra=True))
+            # extra pairs are dropped below (only `expected` is read): the model sometimes adds a ticker
+            # that a headline names but the article is not tagged with, e.g. "NVIDIA and Meta ..." on NVDA
             for r in result.data["results"]:
                 answers[(r["article_id"], r["ticker"])].append(r)
             hashes.append(result.prompt_hash); versions.add(result.model_version); cached.append(result.cached)

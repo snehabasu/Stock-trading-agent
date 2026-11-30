@@ -36,13 +36,15 @@ def article_view(item: dict) -> dict:
             "summary": (item.get("summary") or "").strip()}
 
 
-def expect_pairs(rows, expected, label: str):
-    """Raise LLMValidationError unless `rows` covers each expected (article_id, ticker) exactly once."""
+def expect_pairs(rows, expected, label: str, allow_extra: bool = False):
+    """Raise LLMValidationError unless `rows` covers each expected (article_id, ticker) exactly once.
+    allow_extra=True tolerates pairs that were not asked for (the caller ignores them); missing and
+    duplicated expected pairs still fail."""
     from src.llm_client import LLMValidationError
     got = [(r["article_id"], r["ticker"]) for r in rows]
-    dupes = sorted({p for p in got if got.count(p) > 1})
+    dupes = sorted({p for p in got if got.count(p) > 1 and (not allow_extra or p in set(expected))})
     missing = sorted(set(expected) - set(got))
-    extra = sorted(set(got) - set(expected))
+    extra = [] if allow_extra else sorted(set(got) - set(expected))
     problems = []
     if missing: problems.append(f"missing {missing[:5]}")
     if extra: problems.append(f"unexpected {extra[:5]}")
