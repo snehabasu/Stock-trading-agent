@@ -123,6 +123,37 @@ python -m src.cli evaluate-runs --start 2026-08-01 --end 2026-09-30 \
 - **Audit** checks every trading day has a schema-valid Proposal within limits, and every cited article was shown to the agent and was published (and any known update made) before the decision time.
 - The paper tracker in `src/market_features.py` (overnight drift, fills at the open, 5 bps cost) only feeds the agent's portfolio and memory; Punit's backtester is the authoritative P&L.
 
+## Backtester (official P&L)
+`src/backtester.py` recomputes each run's P&L from the stored Proposals (`data/decisions/<run>.jsonl`, or `decision_log` if no file) and the daily bars only. It never reads the agent's own bookkeeping (`nav_before`, `portfolio_before_json`, `target_json`, `market_features.advance`), so it is an independent check on the paper numbers.
+```bash
+python -m src.cli backtest --run tech-news-named-moderate-decide-v2 --run tech-nonews-named-moderate-decide-v2 \
+  --run non_tech-news-named-moderate-decide-v2 --run non_tech-nonews-named-moderate-decide-v2 --reconcile
+```
+- **Accounting:** share-based. A Proposal stamped `as_of` executes at the open of the first session whose bar is stamped after `as_of`; each position is resized to weight x NAV at that open, and 5 bps of traded notional is paid from cash. Shares are then held and marked at each close. Cash earns nothing; bars are adjusted (`adjustment=all`), so dividends are reinvested.
+- **Holds:** `--hold-mode no_trade` (default) trades nothing on `hold=true`. `--hold-mode rebalance` trades back to the stamped weights, which is the paper tracker's convention (it re-trades the overnight drift on holds); with it the backtester matches the paper NAV to within 1e-6 in the tests.
+- **Benchmark:** equal weight in the run's universe, bought at the first execution open with the same cost, held.
+- **Checks** (non-zero exit if any fail): Proposal schema, weights + cash = 1, tickers inside the universe, `as_of` increasing, a proposal for every session, missing bars, no citations in no-news runs, and every cited article returned by `get_events(db, ticker, as_of)` for a universe ticker (its event was available at decision time).
+- **Output:** a table (return, benchmark, excess, Sharpe, vol, max drawdown, beta, alpha, IR, invested, traded per day, total cost), the news effect (news minus no-news, paired daily returns, t-statistic), `--reconcile` NAV differences against the paper tracker, and the daily NAV in `data/backtests/<run>.csv`. `--mark-through YYYY-MM-DD` keeps marking the last portfolio past its execution day. Run names with a decision-model suffix are fine; the universe is read from the first part of the name.
+
+## Baselines and confidence intervals
+`src/baselines.py` writes non-LLM strategies as ordinary Proposals (`data/decisions/<run>.jsonl`), so the backtester scores them with the same execution, cost and checks as the agent. No LLM is called.
+
+| baseline | run name | rule |
+|---|---|---|
+| SPY buy-and-hold | `spy-baseline-buyhold` | 100% SPY at the first open, then hold (the market) |
+| momentum | `<universe>-baseline-momentum-<profile>` | equal weight tilted by the rank of the trailing 20-session return (bars before `as_of` only), rebalanced every 5 sessions |
+| dictionary sentiment | `<universe>-baseline-sentiment-<profile>` | equal weight tilted by the rank of each ticker's mean headline+summary tone (finance word lists, Loughran-McDonald style) over the same 3-day `get_news` window the agent sees, rebalanced daily |
+
+Momentum and sentiment follow the agent's mandate: start at (1 - `min_cash`)/N, weight = base x (1 + `BASELINE_TILT` x rank z) with z in [-1, 1] (no signal = equal weight), capped at `max_position`, long-only. `max_turnover` is not enforced (the table shows traded per day). SPY is bars only: it is never in the news or decision universe (`config.BENCHMARK_TICKERS`). Settings are in `config.py` under "Baselines and confidence intervals".
+
+```bash
+python -m src.cli backfill --bars-only --start 2026-04-29 --end 2026-11-21   # adds SPY bars once, no news re-pull
+python -m src.cli baseline --start 2026-08-01 --end 2026-09-30 --universe tech  # writes all three (or --baseline momentum ...)
+python -m src.cli backtest --ci --run tech-news-named-moderate-decide-v3 --run tech-nonews-named-moderate-decide-v3 \
+  --run spy-baseline-buyhold --run tech-baseline-momentum-moderate --run tech-baseline-sentiment-moderate
+```
+`--ci` (`src/bootstrap.py`) adds 95% intervals from a circular moving-block bootstrap (blocks of 5 sessions, 10,000 seeded resamples; `--block`, `--samples-ci` override): per run, total return and Sharpe, and excess over the run's equal-weight benchmark; then the news effect (news minus no-news) and every agent run minus every baseline run, as paired differences in compounded total return and in mean daily return with two-sided bootstrap p-values. Paired comparisons resample both runs on the same days, so the shared market move cancels. Blocks keep the autocorrelation that holds and slow rebalancing create; i.i.d. resampling would make the intervals too narrow. With ~40 validation days expect wide intervals: report them, do not read significance into point estimates.
+
 ## Risk guardrails (Task 4, H3 dataset)
 `src/guardrails.py` checks every proposal in plain code (no LLM) after the review round and returns a **GuardrailResult** (`schemas/guardrail_result.schema.json`, sample `data/sample_guardrail_result.json`). It is stored in `decision_log.guardrail_json` and exported to `data/guardrails/<run>.jsonl`. That file is the H3 dataset.
 
