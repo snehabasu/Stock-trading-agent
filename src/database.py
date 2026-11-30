@@ -75,6 +75,9 @@ class Database:
             for col,kind in TRIAGE_ADDED_COLUMNS:  # databases created before these columns existed
                 if col not in cols:
                     conn.execute(f"ALTER TABLE triage_results ADD COLUMN {col} {kind}")
+            dcols={r[1] for r in conn.execute("PRAGMA table_info(decision_log)")}
+            if "guardrail_json" not in dcols:  # GuardrailResult per decision (H3), added 2026-11-30
+                conn.execute("ALTER TABLE decision_log ADD COLUMN guardrail_json TEXT")
     def upsert_news(self, item):
         raw = json.dumps(item.get("raw", {}), default=str)
         symbols = json.dumps(sorted(set(item["tickers"])))

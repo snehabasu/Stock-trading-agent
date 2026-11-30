@@ -97,7 +97,7 @@ python -m src.cli evaluate-runs --start 2026-08-01 --end 2026-09-30 \
 - **No-news mode** removes `news_events` from the prompt and requires an empty citation list.
 - **Masking** maps tickers, company names, well-known executives and flagship brands to stable IDs (`CO01`..`CO15`, `COxx-exec`, `COxx-brand`; seeded shuffle) in everything the model sees, including the what-if output, and maps the answer back. Price levels are never shown (returns/volatility only) so they cannot identify a company. Extend `src/masking.py: ALIASES` if review finds identifying words leaking through.
 - **Universe groups** (`config.UNIVERSE_GROUPS`): `tech` = AVGO, META, MSFT, NVDA, ORCL, QCOM; `non_tech` = the other 9. META (GICS Communication Services) is grouped with tech as a heavily covered platform company.
-- **Prompt versions:** `decide-v1` parked ~65% in cash and held on 40 of 42 validation days (audit PASS, but useless as a strategy). `decide-v2` adds a benchmark mandate: start from equal weight in the run's universe ((1 - min_cash)/N per stock) and tilt on evidence; cash above `min_cash` is an active bet that needs a reason. Funding a new all-cash portfolio is exempt from `max_turnover` (the limit governs rebalancing); every other limit still applies. `decide-v3` (default) is v2 plus the fix for the known issue below: the prompt states that exemption and tells the model to deploy in one step, and the context carries `portfolio.initial_deployment` (true only while all cash). v1/v2 prompts and contexts are unchanged, so their cached runs still replay.
+- **Prompt versions:** `decide-v1` parked ~65% in cash and held on 40 of 42 validation days (audit PASS, but useless as a strategy). `decide-v2` adds a benchmark mandate: start from equal weight in the run's universe ((1 - min_cash)/N per stock) and tilt on evidence; cash above `min_cash` is an active bet that needs a reason. Funding a new all-cash portfolio is exempt from `max_turnover` (the limit governs rebalancing); every other limit still applies. `decide-v3` is v2 plus the fix for the known issue below: the prompt states that exemption and tells the model to deploy in one step, and the context carries `portfolio.initial_deployment` (true only while all cash). v1/v2 prompts and contexts are unchanged, so their cached runs still replay. `decide-v4` (default) is v3 plus the sector caps and drawdown halt (see Risk guardrails); its context adds `market[].sector`, `risk_profile.sector_caps`, `risk_profile.max_drawdown` and `portfolio.drawdown`/`drawdown_halt`.
 - **Scoring** (`src/evaluate_runs.py`): return, Sharpe, max drawdown, beta/alpha and information ratio against the run's own equal-weight buy-and-hold benchmark (bought at the first execution open with the same cost), plus the news effect = news minus no-news daily returns with a t-statistic. Judge tech vs non-tech on excess/alpha and on the news effect, not raw return (raw return mostly measures the sector). A quick read only; ~40 days is short.
 - **Validation results** (2026-08-03..09-30, 42 days, gemini-3.5-flash-lite, `decide-v2`, moderate; all audits PASS; `data/decisions/`):
 
@@ -122,3 +122,27 @@ python -m src.cli evaluate-runs --start 2026-08-01 --end 2026-09-30 \
 - **Tuning on validation only:** `decide` refuses any range overlapping the test split unless `--allow-test` is passed.
 - **Audit** checks every trading day has a schema-valid Proposal within limits, and every cited article was shown to the agent and was published (and any known update made) before the decision time.
 - The paper tracker in `src/market_features.py` (overnight drift, fills at the open, 5 bps cost) only feeds the agent's portfolio and memory; Punit's backtester is the authoritative P&L.
+
+## Risk guardrails (Task 4, H3 dataset)
+`src/guardrails.py` checks every proposal in plain code (no LLM) after the review round and returns a **GuardrailResult** (`schemas/guardrail_result.schema.json`, sample `data/sample_guardrail_result.json`). It is stored in `decision_log.guardrail_json` and exported to `data/guardrails/<run>.jsonl`. That file is the H3 dataset.
+
+| profile | max_position | sector_cap | min_cash | max_turnover | max_drawdown |
+|---|---|---|---|---|---|
+| conservative | 10% | 25% | 40% | 20% | 8% |
+| moderate | 20% | 40% | 10% | 35% | 12% |
+| aggressive | 30% | 60% | 0% | 60% | 20% |
+
+| rule | breach | action |
+|---|---|---|
+| `non_finite`, `unknown_ticker` | NaN/inf weight, ticker outside the run's universe | **reject** the proposal (`config.REJECT_RULES`); the portfolio stays as it was |
+| `short` | negative weight | clip to 0 |
+| `position_cap` | weight > max_position | cap |
+| `sector_cap` | GICS sector weight > its cap | scale the sector down |
+| `leverage`, `cash_floor` | weights sum > 100%, cash < min_cash | scale gross exposure to 1 - min_cash |
+| `drawdown_halt` | NAV more than max_drawdown below its peak over the last 20 decisions | block every buy (sells allowed) until back inside |
+| `turnover_cap` | one-way turnover > max_turnover (first buy-in from cash exempt) | move part of the way to the target |
+
+- Each violation is logged as `{rule, subject, value, limit, action, detail}`. `draft_violations` holds the rules the LLM's first draft broke before the what-if review, so H3 can compare draft against final.
+- **Sector caps** use `SECTOR_CAP_MODE = "benchmark_floor"` (PK, 2026-11-30): a sector's cap is the larger of the profile cap and its equal-weight benchmark share in the run's universe, so a tech run can still hold its benchmark (IT cap 75% at moderate, since 5 of the 6 tech names are IT). `config.SECTORS` holds the GICS map (META = Communication Services).
+- After the adjustments, the final weights are checked against every rule again. A breach raises `GuardrailError` instead of trading. A fuzz test sends 1,000 random bad proposals through without producing an invalid portfolio.
+- **Replay:** `decide-v1`..`v3` default to `guardrails="g1"` (the original `enforce()` with unchanged prompts and contexts), so cached v2/v3 runs replay with identical prompts and weights. `decide-v4` uses `g2` (every rule). `DecisionConfig(guardrails="g2")` on an older prompt gets its own run name (`...-decide-v3-g2`).
