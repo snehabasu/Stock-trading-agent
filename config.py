@@ -59,7 +59,7 @@ def canonical_ticker(symbol):
 
 # --- Decision agent (Task 3) -----------------------------------------------------
 DECISION_MODEL = "gemini-3.5-flash-lite"
-DECISION_PROMPT_VERSION = "decide-v2"
+DECISION_PROMPT_VERSION = "decide-v3"
 DECISION_USE_NEWS = True         # False = "same LLM without news" baseline / remove-news robustness test
 DECISION_MASK_ENTITIES = False   # True = anonymize names/tickers as CO01..CO15 (H2)
 DECISION_RISK_PROFILE = "moderate"
