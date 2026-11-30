@@ -122,3 +122,15 @@ python -m src.cli evaluate-runs --start 2026-08-01 --end 2026-09-30 \
 - **Tuning on validation only:** `decide` refuses any range overlapping the test split unless `--allow-test` is passed.
 - **Audit** checks every trading day has a schema-valid Proposal within limits, and every cited article was shown to the agent and was published (and any known update made) before the decision time.
 - The paper tracker in `src/market_features.py` (overnight drift, fills at the open, 5 bps cost) only feeds the agent's portfolio and memory; Punit's backtester is the authoritative P&L.
+
+## Backtester (official P&L)
+`src/backtester.py` recomputes each run's P&L from the stored Proposals (`data/decisions/<run>.jsonl`, or `decision_log` if no file) and the daily bars only. It never reads the agent's own bookkeeping (`nav_before`, `portfolio_before_json`, `target_json`, `market_features.advance`), so it is an independent check on the paper numbers.
+```bash
+python -m src.cli backtest --run tech-news-named-moderate-decide-v2 --run tech-nonews-named-moderate-decide-v2 \
+  --run non_tech-news-named-moderate-decide-v2 --run non_tech-nonews-named-moderate-decide-v2 --reconcile
+```
+- **Accounting:** share-based. A Proposal stamped `as_of` executes at the open of the first session whose bar is stamped after `as_of`; each position is resized to weight x NAV at that open, and 5 bps of traded notional is paid from cash. Shares are then held and marked at each close. Cash earns nothing; bars are adjusted (`adjustment=all`), so dividends are reinvested.
+- **Holds:** `--hold-mode no_trade` (default) trades nothing on `hold=true`. `--hold-mode rebalance` trades back to the stamped weights, which is the paper tracker's convention (it re-trades the overnight drift on holds); with it the backtester matches the paper NAV to within 1e-6 in the tests.
+- **Benchmark:** equal weight in the run's universe, bought at the first execution open with the same cost, held.
+- **Checks** (non-zero exit if any fail): Proposal schema, weights + cash = 1, tickers inside the universe, `as_of` increasing, a proposal for every session, missing bars, no citations in no-news runs, and every cited article returned by `get_events(db, ticker, as_of)` for a universe ticker (its event was available at decision time).
+- **Output:** a table (return, benchmark, excess, Sharpe, vol, max drawdown, beta, alpha, IR, invested, traded per day, total cost), the news effect (news minus no-news, paired daily returns, t-statistic), `--reconcile` NAV differences against the paper tracker, and the daily NAV in `data/backtests/<run>.csv`. `--mark-through YYYY-MM-DD` keeps marking the last portfolio past its execution day. Run names with a decision-model suffix are fine; the universe is read from the first part of the name.
