@@ -44,3 +44,9 @@ def test_dry_run(capsys):
     assert rep.main(["--dry-run", "--from", "backtest"]) == 0
     out = capsys.readouterr().out
     assert "backtest" in out and "decide" not in out.split("# 01")[1].split("\n")[0]
+
+
+def test_dashboard_is_the_optional_last_stage():
+    stages = rep.build_stages("validation")
+    assert stages[-1][0] == "dashboard" and "results/validation/dashboard.html" in stages[-1][1][0]
+    assert "dashboard" not in dict(rep.build_stages("validation", dashboard=False))
