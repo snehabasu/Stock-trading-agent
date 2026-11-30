@@ -162,9 +162,19 @@ SEC_CIKS = {
 assert sorted(SEC_CIKS) == sorted(TICKERS)
 # Share-count concepts in preference order, with a multiplier into the share class whose price we hold.
 MCAP_DEFAULT_CONCEPTS = ["dei:EntityCommonStockSharesOutstanding", "us-gaap:CommonStockSharesOutstanding"]
+# A count not read from company facts: the cover page's per-class dei:EntityCommonStockSharesOutstanding,
+# read from each 10-Q/10-K's inline XBRL and summed with MCAP_COVER_CLASSES weights (src/market_caps.py).
+MCAP_COVER_BY_CLASS = "cover:EntityCommonStockSharesOutstandingByClass"
 MCAP_SHARE_CONCEPTS = {
     # Class A + B together (B converts 1:1); the cover page lists each class separately.
     "META": [("us-gaap:WeightedAverageNumberOfSharesOutstandingBasic", 1.0)],
-    # reported in Class A equivalents; 1 A = 1500 B, and the price in the database is BRK.B's.
-    "BRK-B": [("us-gaap:WeightedAverageNumberOfSharesOutstandingBasic", 1500.0)],
+    # Mastercard's undimensioned cover-page count stops in 2010 (later ones are per class); the
+    # weighted-average basic count covers Class A + B (B converts 1:1) and is current.
+    "MA": [("us-gaap:WeightedAverageNumberOfSharesOutstandingBasic", 1.0)],
+    # Berkshire's company facts carry no usable count after 2015 (cover page is per class), so the
+    # Class A and Class B cover counts are read from each filing; 1 A = 1500 B, and the price we hold is BRK.B's.
+    "BRK-B": [(MCAP_COVER_BY_CLASS, 1.0)],
 }
+MCAP_COVER_CLASSES = {"BRK-B": {"us-gaap:CommonClassAMember": 1500.0, "us-gaap:CommonClassBMember": 1.0}}
+MCAP_COVER_SINCE = "2024-01-01"      # filings read for cover-page counts (one request each)
+MCAP_MAX_SHARE_AGE_DAYS = 400        # a share count dated more than this before as_of is ignored (stale)

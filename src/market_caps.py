@@ -13,8 +13,13 @@ Which number (config.MCAP_SHARE_CONCEPTS, first concept with a usable value wins
            then us-gaap:CommonStockSharesOutstanding (balance sheet, period end).
   META     us-gaap:WeightedAverageNumberOfSharesOutstandingBasic: Class A + Class B together
            (B converts 1:1 to A); the cover page counts each class separately.
-  BRK-B    the same weighted-average count, which Berkshire reports in Class A equivalents,
-           x 1500 to express it in Class B shares, because the price we hold is BRK.B's.
+  MA       the same weighted-average count (Class A + B); its undimensioned cover-page count
+           stops in 2010.
+  BRK-B    company facts has no usable count after 2015, so the cover page's per-class counts
+           are read from each 10-Q/10-K's inline XBRL (SEC submissions + archive) and expressed
+           in Class B shares (A x 1500 + B), because the price we hold is BRK.B's.
+A count dated more than config.MCAP_MAX_SHARE_AGE_DAYS before as_of is stale and ignored (the
+next concept is tried; with none usable the ticker has no cap and gets no weight).
 Within the latest usable filing the fact with the latest period end is taken (the quarter,
 not the year-to-date, when both end on the same day).
 
@@ -36,12 +41,14 @@ clients for a name and contact email, e.g. "Jane Doe jane@example.edu").
 from __future__ import annotations
 
 import csv
+import re
 import time
+from datetime import date
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence
 
-from config import (ALPACA_BAR_SYMBOLS, MCAP_DEFAULT_CONCEPTS, MCAP_SHARE_CONCEPTS, SEC_CIKS, TICKERS, alpaca_symbols,
-                    canonical_ticker)
+from config import (ALPACA_BAR_SYMBOLS, MCAP_COVER_BY_CLASS, MCAP_COVER_CLASSES, MCAP_COVER_SINCE, MCAP_DEFAULT_CONCEPTS,
+                    MCAP_MAX_SHARE_AGE_DAYS, MCAP_SHARE_CONCEPTS, SEC_CIKS, TICKERS, alpaca_symbols, canonical_ticker)
 
 REFERENCE_DIR = Path(__file__).resolve().parent.parent / "data" / "reference"
 SHARES_CSV = REFERENCE_DIR / "shares_outstanding.csv"
@@ -50,6 +57,8 @@ SHARE_COLS = ["ticker", "concept", "multiplier", "shares", "start", "end", "file
 SPLIT_COLS = ["ticker", "ex_date", "ratio"]
 SEC_FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
+SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
+SEC_ARCHIVE_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{doc}"
 SEC_FORMS = ("10-K", "10-Q", "10-K/A", "10-Q/A", "20-F", "40-F")
 
 
@@ -86,20 +95,79 @@ class SecClient:
         self.session.headers.update({"User-Agent": user_agent, "Accept-Encoding": "gzip, deflate"})
         self.pause = pause
 
-    def get_json(self, url: str) -> dict:
+    def _get(self, url: str, timeout: int = 30):
         for attempt in range(5):
-            r = self.session.get(url, timeout=30)
+            r = self.session.get(url, timeout=timeout)
             if r.status_code in (429, 503) and attempt < 4:
                 time.sleep(2 ** attempt); continue
             r.raise_for_status()
             time.sleep(self.pause)
-            return r.json()
+            return r
         raise RuntimeError(f"SEC retries exhausted for {url}")
+
+    def get_json(self, url: str) -> dict:
+        return self._get(url).json()
+
+    def get_text(self, url: str) -> str:
+        return self._get(url, timeout=90).text
 
     def ciks(self) -> Dict[str, int]:
         """SEC's ticker -> CIK map, keyed by our canonical tickers (BRK-B)."""
         data = self.get_json(SEC_TICKERS_URL)
         return {canonical_ticker(v["ticker"]): int(v["cik_str"]) for v in data.values()}
+
+
+# ---------- cover-page counts by share class (inline XBRL of each filing) ----------
+_ATTR = re.compile(r'([\w:.-]+)="([^"]*)"')
+_FACT = re.compile(r"<ix:nonFraction\b([^>]*)>(.*?)</ix:nonFraction>", re.S | re.I)
+_CONTEXT = re.compile(r'<(?:\w+:)?context\b[^>]*\bid="([^"]+)"[^>]*>(.*?)</(?:\w+:)?context>', re.S)
+_MEMBER = re.compile(r"explicitMember\b[^>]*>\s*([^<\s]+)\s*<")
+_INSTANT = re.compile(r"instant>\s*([^<\s]+)\s*<")
+
+
+def cover_count_from_ixbrl(html: str, weights: Dict[str, float]):
+    """(shares, date) from a filing's cover page: sum of weights[class member] x that class's
+    dei:EntityCommonStockSharesOutstanding. None unless every weighted class is found on one date."""
+    contexts = {}
+    for cid, body in _CONTEXT.findall(html):
+        members, instant = _MEMBER.findall(body), _INSTANT.search(body)
+        contexts[cid] = (members, instant.group(1) if instant else None)
+    found = {}
+    for attrs, text in _FACT.findall(html):
+        a = dict(_ATTR.findall(attrs))
+        if a.get("name") != "dei:EntityCommonStockSharesOutstanding":
+            continue
+        members, instant = contexts.get(a.get("contextRef"), ([], None))
+        if len(members) != 1 or members[0] not in weights or not instant:
+            continue
+        digits = re.sub(r"<[^>]+>|[^0-9.]", "", text)
+        if not digits:
+            continue
+        val = float(digits) * 10 ** int(a.get("scale") or 0)
+        found[members[0]] = (val, instant)
+    if set(found) != set(weights) or len({d for _, d in found.values()}) != 1:
+        return None
+    return sum(weights[m] * v for m, (v, _) in found.items()), next(iter(found.values()))[1]
+
+
+def cover_rows(sec: SecClient, ticker: str, cik: int, since: str = MCAP_COVER_SINCE) -> (List[dict], List[str]):
+    """One MCAP_COVER_BY_CLASS row per 10-Q/10-K filed on or after `since`."""
+    weights = MCAP_COVER_CLASSES[ticker]
+    recent = sec.get_json(SEC_SUBMISSIONS_URL.format(cik=cik)).get("filings", {}).get("recent", {})
+    rows, warnings = [], []
+    for form, filed, acc, doc in zip(recent.get("form", []), recent.get("filingDate", []),
+                                     recent.get("accessionNumber", []), recent.get("primaryDocument", [])):
+        if form not in SEC_FORMS or filed < since or not doc:
+            continue
+        got = cover_count_from_ixbrl(sec.get_text(SEC_ARCHIVE_URL.format(cik=cik, acc=acc.replace("-", ""), doc=doc)),
+                                     weights)
+        if not got:
+            warnings.append(f"{ticker}: no per-class cover-page count in {form} {acc} ({doc})")
+            continue
+        rows.append({"ticker": ticker, "concept": MCAP_COVER_BY_CLASS, "multiplier": 1.0, "shares": got[0],
+                     "start": "", "end": got[1], "filed": filed, "form": form, "accn": acc})
+    rows.sort(key=lambda r: (r["filed"], r["end"]))
+    return rows, warnings
 
 
 def fetch_shares(sec: SecClient, tickers: Sequence[str] = TICKERS) -> (List[dict], List[str]):
@@ -115,10 +183,20 @@ def fetch_shares(sec: SecClient, tickers: Sequence[str] = TICKERS) -> (List[dict
         if live.get(t) and live[t] != cik:
             warnings.append(f"{t}: config CIK {cik} differs from SEC's {live[t]}; using SEC's")
             cik = live[t]
-        facts = sec.get_json(SEC_FACTS_URL.format(cik=cik))
-        got = share_rows_from_facts(t, facts)
+        if any(c == MCAP_COVER_BY_CLASS for c, _ in concepts_for(t)):
+            got, w = cover_rows(sec, t, cik)
+            warnings += w
+            name = t
+        else:
+            facts = sec.get_json(SEC_FACTS_URL.format(cik=cik))
+            got, name = share_rows_from_facts(t, facts), facts.get("entityName")
         if not got:
-            warnings.append(f"{t}: no share counts under {[c for c, _ in concepts_for(t)]} ({facts.get('entityName')})")
+            warnings.append(f"{t}: no share counts under {[c for c, _ in concepts_for(t)]} ({name})")
+        else:
+            latest = max(got, key=lambda r: r["end"])["end"]
+            if _age_days(latest, date.today().isoformat()) > MCAP_MAX_SHARE_AGE_DAYS:
+                warnings.append(f"{t}: newest share count is dated {latest}, older than {MCAP_MAX_SHARE_AGE_DAYS} days; "
+                                f"it will be ignored as stale (check config.MCAP_SHARE_CONCEPTS)")
         rows += got
     return rows, warnings
 
@@ -182,13 +260,20 @@ def load_splits(path=SPLITS_CSV) -> Dict[str, List[dict]]:
 
 
 # ---------- point-in-time lookup ----------
-def shares_at(ticker: str, as_of: str, shares: Dict[str, List[dict]]) -> Optional[dict]:
+def _age_days(end: str, day: str) -> int:
+    return (date.fromisoformat(day[:10]) - date.fromisoformat(end[:10])).days
+
+
+def shares_at(ticker: str, as_of: str, shares: Dict[str, List[dict]],
+              max_age_days: int = MCAP_MAX_SHARE_AGE_DAYS) -> Optional[dict]:
     """The share count known before as_of's date: the first configured concept with a fact filed
-    strictly before that date; within it, the latest filing, then the latest period end."""
+    strictly before that date and dated at most max_age_days before it; within it, the latest
+    filing, then the latest period end."""
     day = as_of[:10]
     rows = shares.get(ticker, [])
     for concept, _ in concepts_for(ticker):
-        known = [r for r in rows if r["concept"] == concept and r["filed"] < day]
+        known = [r for r in rows if r["concept"] == concept and r["filed"] < day
+                 and _age_days(r["end"], day) <= max_age_days]
         if known:
             return max(known, key=lambda r: (r["filed"], r["end"], r["start"]))
     return None
