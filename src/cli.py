@@ -22,6 +22,9 @@ def main():
     p.add_argument("--samples",type=int,default=None,help="self-consistency samples for triage (default: config)")
     p.add_argument("--no-news",action="store_true",help="decide: same LLM without news (baseline / remove-news test)")
     p.add_argument("--mask",action="store_true",help="decide: anonymize companies and tickers (H2)")
+    p.add_argument("--perturb",default=None,choices=["shuffle","contradict","duplicate"],
+                   help="decide/audit-decisions/evaluate-runs: robustness test on the news (src/perturb.py); "
+                        "gets its own run name")
     p.add_argument("--profile",default=None,help="decide: risk profile (conservative|moderate|aggressive)")
     p.add_argument("--universe",default=None,help="decide: universe group (all|tech|non_tech)")
     p.add_argument("--decision-model",default=None,
@@ -181,6 +184,7 @@ def decision_config(a):
     over={}
     if a.no_news: over["use_news"]=False
     if a.mask: over["mask"]=True
+    if getattr(a,"perturb",None): over["news_perturb"]=a.perturb
     if a.profile: over["profile"]=a.profile
     if a.universe: over["universe"]=a.universe
     if a.decision_model: over["model"]=a.decision_model

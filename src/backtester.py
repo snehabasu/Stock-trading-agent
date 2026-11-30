@@ -342,14 +342,25 @@ def write_csv(result: dict, path) -> Path:
     return path
 
 
+def clean_run_name(run: str) -> str:
+    """The run without its news-perturbation suffix (robustness tests, src/perturb.py)."""
+    from src.perturb import PERTURBATIONS
+    parts = run.split("-")
+    return "-".join(p for p in parts if p not in PERTURBATIONS)
+
+
 def news_pairs(results: Iterable[dict]) -> List[dict]:
+    """news minus no-news for every news run; a perturbed news run is also paired with its clean
+    news twin (perturbed minus clean)."""
     by_run = {r["run"]: r for r in results}
     out = []
     for run, r in by_run.items():
         if r["meta"]["use_news"]:
-            twin = run.replace("-news-", "-nonews-", 1)
-            if twin in by_run:
-                out.append({"a": run, "b": twin, **paired(r["summary"], by_run[twin]["summary"])})
+            clean = clean_run_name(run)
+            twins = [clean.replace("-news-", "-nonews-", 1)] + ([clean] if clean != run else [])
+            for twin in twins:
+                if twin in by_run:
+                    out.append({"a": run, "b": twin, **paired(r["summary"], by_run[twin]["summary"])})
     return out
 
 
@@ -366,9 +377,11 @@ def format_results(results: Sequence[dict], recon: Optional[Dict[str, dict]] = N
         lines.append(f"{r['run']:<{w}}  {s['days']:>4}  " + "  ".join(f"{f.format(s[k]):>8}" for k, _, f in cols))
     pairs = news_pairs(results)
     if pairs:
-        lines.append("\nNews effect (news minus no-news; t on daily return differences):")
+        lines.append("\nNews effect (news minus no-news, and perturbed news minus clean news; t on daily return "
+                     "differences):")
         for p in pairs:
-            lines.append(f"  {p['a']}: {p['diff_total']:+.2%} over {p['days']} days, "
+            what = "vs clean news" if clean_run_name(p['a']) == p['b'] else "vs no-news"
+            lines.append(f"  {p['a']} {what}: {p['diff_total']:+.2%} over {p['days']} days, "
                          f"{p['diff_mean_daily'] * 1e4:+.1f} bps/day, t = {p['t_stat']:+.2f}")
     for r in results:
         c = r["citations"]
