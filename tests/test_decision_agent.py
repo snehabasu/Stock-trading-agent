@@ -315,7 +315,17 @@ def test_v4_logs_guardrail_result_per_decision_and_exports_it(tmp_path, db):
     assert audit_run(db, cfg.run_name)["problems"] == []
 
 
-def test_v4_context_shows_sector_caps_sectors_and_drawdown(tmp_path, db):
+def test_v4_context_with_sector_cap_off_shows_no_sectors(tmp_path, db):
+    agent = DecisionAgent(db, llm(tmp_path, FakeGemini()), DecisionConfig())
+    assert "sector" not in agent._system() and "drawdown_halt" in agent._system()
+    ctx, *_ = agent.build_context("2026-08-03T00:00:00Z", agent.portfolio_at("2026-08-03T00:00:00Z"))
+    assert "sector_caps" not in ctx["risk_profile"] and all("sector" not in m for m in ctx["market"])
+    assert ctx["risk_profile"]["max_drawdown"] == 0.12 and ctx["portfolio"]["drawdown_halt"] is False
+
+
+def test_v4_context_shows_sector_caps_sectors_and_drawdown(tmp_path, db, monkeypatch):
+    import config
+    monkeypatch.setattr(config, "SECTOR_CAP_MODE", "benchmark_floor")
     agent = DecisionAgent(db, llm(tmp_path, FakeGemini()), DecisionConfig())
     system = agent._system()
     assert "sector_caps" in system and "drawdown_halt" in system

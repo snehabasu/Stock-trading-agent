@@ -210,13 +210,12 @@ You receive JSON with:
   max_turnover = max one-way turnover per day (fraction of NAV); vol_ceiling = guidance for annualized
   portfolio volatility. max_turnover governs rebalancing only: the initial deployment of an all-cash
   portfolio is exempt, so on that day go straight to your full intended allocation in one step (every
-  other limit still applies). Do not ramp in over several days. sector_caps = max total weight per
-  sector (each stock's sector is in `market`). max_drawdown = the largest allowed fall of NAV from its
+  other limit still applies). Do not ramp in over several days.{sector_rule} max_drawdown = the largest allowed fall of NAV from its
   recent peak: while portfolio.drawdown_halt is true no position may be increased (sells are allowed).
 - portfolio: current weights (fractions of NAV) and cash. initial_deployment is true when the portfolio
   is all cash and today's trades are therefore exempt from max_turnover. drawdown is the current fall
   from the recent NAV peak.
-- market: sector, recent returns and 20-day annualized volatility per stock (price levels are not given).
+- market: {sector_field}recent returns and 20-day annualized volatility per stock (price levels are not given).
 - news_events: {news}
 - memory: your recent decisions, newest first, with the portfolio return since each one.
 {masking}
@@ -232,6 +231,8 @@ Decide:
 
 Use only the information provided. Do not use outside knowledge about these companies or later events.""",
 }
+
+_SECTOR_RULE = (" sector_caps = max total weight per\n  sector (each stock's sector is in `market`).")
 
 _NEWS_ON = ("point-in-time news events: article_id, ticker, headline, event_type, direction, horizon, "
             "confidence (that the direction is right) and age_days.")
@@ -327,9 +328,10 @@ class DecisionAgent:
             risk_shown = {k: self.cfg.risk[k] for k in LEGACY_RISK_KEYS}
         else:
             risk_shown = {k: v for k, v in self.cfg.risk.items() if k != "sector_cap"}
-            risk_shown["sector_caps"] = self.cfg.sector_caps
-            for row in market:
-                row["sector"] = SECTORS[m.unticker(row["ticker"])]
+            if self.cfg.sector_caps:  # SECTOR_CAP_MODE "off" shows no caps and no sectors
+                risk_shown["sector_caps"] = self.cfg.sector_caps
+                for row in market:
+                    row["sector"] = SECTORS[m.unticker(row["ticker"])]
         context = {"risk_profile": risk_shown,
                    "portfolio": {"cash": round(state.cash, 4),
                                  "positions": [{"ticker": m.ticker(t), "weight": round(w, 4)}
@@ -352,7 +354,9 @@ class DecisionAgent:
         neutral = (1 - self.cfg.risk["min_cash"]) / len(self.cfg.tickers)
         return PROMPTS[self.cfg.prompt_version].format(
             news=_NEWS_ON if self.cfg.use_news else _NEWS_OFF, cite=_CITE_ON if self.cfg.use_news else _CITE_OFF,
-            masking=_MASK_NOTE if self.cfg.mask else "", cost=TRANSACTION_COST_BPS, neutral=neutral)
+            masking=_MASK_NOTE if self.cfg.mask else "", cost=TRANSACTION_COST_BPS, neutral=neutral,
+            sector_rule=_SECTOR_RULE if self.cfg.sector_caps else "",
+            sector_field="sector, " if self.cfg.sector_caps else "")
 
     def _schema(self, visible: List[str], context_ids: List[str]) -> dict:
         cite_items = {"type": "string", "enum": context_ids} if context_ids else {"type": "string"}

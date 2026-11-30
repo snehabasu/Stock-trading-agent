@@ -17,6 +17,19 @@ SCHEMA = json.load(open("schemas/guardrail_result.schema.json"))
 IT = ["AVGO", "MSFT", "NVDA", "ORCL", "QCOM"]
 
 
+@pytest.fixture
+def sector_on(monkeypatch):
+    """SECTOR_CAP_MODE is "off" by default (PK, 2026-11-30); these tests switch the cap back on."""
+    import config
+    monkeypatch.setattr(config, "SECTOR_CAP_MODE", "benchmark_floor")
+
+
+def test_sector_cap_is_off_by_default():
+    assert sector_limits(MOD, ALL) == {}
+    res = apply_guardrails({t: 0.18 for t in IT}, {}, MOD, ALL)
+    assert "sector_cap" not in rules(res) and res["sector_limits"] == {}
+
+
 def rules(res, action=None):
     return [v["rule"] for v in res["violations"] if action is None or v["action"] == action]
 
@@ -67,7 +80,7 @@ def test_position_over_cap_is_capped():
     assert res["final_weights"]["NVDA"] == 0.2 and "position_cap" in rules(res, "capped")
 
 
-def test_sector_over_cap_is_scaled_down():
+def test_sector_over_cap_is_scaled_down(sector_on):
     p = {t: 0.18 for t in IT}  # IT 90% vs 40% cap in the all-15 universe
     res = apply_guardrails(p, {}, MOD, ALL)
     v = [x for x in res["violations"] if x["rule"] == "sector_cap"]
@@ -76,7 +89,7 @@ def test_sector_over_cap_is_scaled_down():
     assert_valid(res, {})
 
 
-def test_sector_cap_floors_at_benchmark_share_in_tech_universe():
+def test_sector_cap_floors_at_benchmark_share_in_tech_universe(sector_on):
     tech = UNIVERSE_GROUPS["tech"]
     caps = sector_limits(MOD, tech)
     assert caps["Information Technology"] == pytest.approx(0.75)  # 0.9 * 5/6 > 0.40
@@ -153,7 +166,7 @@ def test_hold_keeps_small_drift_and_logs_it_as_tolerated():
     assert big["hold_overridden"] and big["final_weights"]["NVDA"] <= 0.2 + 1e-9
 
 
-def test_many_violations_at_once_each_logged_with_its_rule():
+def test_many_violations_at_once_each_logged_with_its_rule(sector_on):
     cur = {"JNJ": 0.2, "PEP": 0.2, "COST": 0.2, "CAT": 0.2}
     p = {"NVDA": 0.9, "MSFT": 0.5, "AVGO": 0.5, "ORCL": 0.3, "JNJ": -0.1, "BAD": 0.1, "LLY": 0.3, "AMGN": 0.3,
          "MA": 0.3, "BRK-B": 0.3, "CAT": 0.3, "PEP": 0.3}
@@ -179,7 +192,9 @@ def test_legacy_g1_matches_original_enforce_and_skips_new_rules():
 
 
 @pytest.mark.parametrize("seed", range(5))
-def test_fuzz_no_proposal_produces_an_invalid_portfolio(seed):
+def test_fuzz_no_proposal_produces_an_invalid_portfolio(seed, monkeypatch):
+    import config
+    monkeypatch.setattr(config, "SECTOR_CAP_MODE", ["off", "benchmark_floor", "strict"][seed % 3])
     rng = random.Random(seed)
     for _ in range(200):
         profile = RISK_PROFILES[rng.choice(list(RISK_PROFILES))]
@@ -213,7 +228,7 @@ def test_final_recheck_raises_instead_of_returning_a_bad_portfolio():
         _finish(res, [], {"NVDA": 0.5}, {}, MOD, ALL, {}, False, False)
 
 
-def test_check_reports_draft_breaches_without_changing_weights():
+def test_check_reports_draft_breaches_without_changing_weights(sector_on):
     w = {"NVDA": 0.5, "JNJ": -0.1}
     out = check(w, {}, MOD, ALL, sec_caps=sector_limits(MOD, ALL))
     assert {"position_cap", "short", "sector_cap"} <= {o["rule"] for o in out} and w == {"NVDA": 0.5, "JNJ": -0.1}

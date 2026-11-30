@@ -97,11 +97,13 @@ SECTORS = {
     "CAT": "Industrials", "COST": "Consumer Staples", "PEP": "Consumer Staples",
 }
 assert sorted(SECTORS) == sorted(TICKERS)
-# How sector_cap applies when a universe is itself concentrated (5 of the 6 tech names are IT):
+# How sector_cap applies. "off" (PK, 2026-11-30): it does not bear on the primary question (does
+# news help?), so it is disabled for now; switch it back on with one of the other modes.
+#   "off":             no sector cap (decide-v4 then shows no sector caps or sectors to the agent)
 #   "benchmark_floor": cap = max(sector_cap, the sector's equal-weight benchmark share in the run's universe)
 #   "strict":          cap = sector_cap everywhere
 #   "all_only":        sector cap only in the full 15-stock universe
-SECTOR_CAP_MODE = "benchmark_floor"
+SECTOR_CAP_MODE = "off"
 DRAWDOWN_WINDOW = 20             # decisions in the rolling NAV peak used for the drawdown halt
 # Guardrail rules that reject a proposal outright (the portfolio is then left as it was) instead of
 # adjusting it. Rules not listed are repaired by projection onto the limits.

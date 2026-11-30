@@ -13,14 +13,7 @@
     "PEP": 0.1,
     "WFC": 0.05
   },
-  "sector_limits": {
-    "Communication Services": 0.4,
-    "Consumer Staples": 0.4,
-    "Financials": 0.4,
-    "Health Care": 0.4,
-    "Industrials": 0.4,
-    "Information Technology": 0.4
-  },
+  "sector_limits": {},
   "drawdown": {
     "nav": 1.031,
     "peak_nav": 1.04,
@@ -32,16 +25,16 @@
   "limits_over_turnover": false,
   "status": "adjusted",
   "final_weights": {
-    "AVGO": 0.092307,
+    "AVGO": 0.15,
     "JNJ": 0.1,
-    "MSFT": 0.123076,
-    "NVDA": 0.123076,
-    "ORCL": 0.061538,
+    "MSFT": 0.2,
+    "NVDA": 0.2,
+    "ORCL": 0.1,
     "PEP": 0.1,
     "WFC": 0.05
   },
-  "final_cash": 0.350003,
-  "turnover": 0.211541,
+  "final_cash": 0.1,
+  "turnover": 0.2,
   "violations": [
     {
       "rule": "position_cap",
@@ -50,14 +43,6 @@
       "limit": 0.2,
       "action": "capped",
       "detail": "NVDA: weight 0.2500 capped at max_position 0.20"
-    },
-    {
-      "rule": "sector_cap",
-      "subject": "Information Technology",
-      "value": 0.65,
-      "limit": 0.4,
-      "action": "scaled",
-      "detail": "Information Technology: weight 0.6500 scaled to sector cap 0.40"
     }
   ],
   "valid": true,
@@ -77,14 +62,6 @@
       "limit": 0.2,
       "action": "none",
       "detail": "NVDA: weight 0.3500 exceeds max_position 0.20"
-    },
-    {
-      "rule": "sector_cap",
-      "subject": "Information Technology",
-      "value": 0.85,
-      "limit": 0.4,
-      "action": "none",
-      "detail": "Information Technology: weight 0.8500 exceeds sector cap 0.40"
     },
     {
       "rule": "leverage",

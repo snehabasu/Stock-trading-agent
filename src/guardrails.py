@@ -29,7 +29,8 @@ from __future__ import annotations
 import math
 from typing import Dict, Iterable, List, Optional
 
-from config import DRAWDOWN_WINDOW, REJECT_RULES, SECTOR_CAP_MODE, SECTORS, TICKERS
+import config
+from config import DRAWDOWN_WINDOW, REJECT_RULES, SECTORS, TICKERS
 
 EPS = 1e-6
 TURNOVER_TOL = 2e-5  # rounding weights down to 1e-6 can add a few 1e-6 of turnover across 15 names
@@ -54,11 +55,13 @@ def turnover(current: Dict[str, float], target: Dict[str, float]) -> float:
     return (d_stock + d_cash) / 2
 
 
-def sector_limits(profile: dict, universe: Iterable[str], mode: str = SECTOR_CAP_MODE,
+def sector_limits(profile: dict, universe: Iterable[str], mode: Optional[str] = None,
                   sectors: Dict[str, str] = SECTORS) -> Dict[str, float]:
-    """Effective cap per sector present in the universe ({} when no sector cap applies)."""
+    """Effective cap per sector present in the universe ({} when no sector cap applies).
+    mode defaults to config.SECTOR_CAP_MODE, read at call time."""
     universe = list(universe)
-    if "sector_cap" not in profile or not universe:
+    mode = mode or config.SECTOR_CAP_MODE
+    if mode == "off" or "sector_cap" not in profile or not universe:
         return {}
     if mode == "all_only" and sorted(universe) != sorted(TICKERS):
         return {}
@@ -164,13 +167,14 @@ def _scale_sectors(w, sec_caps):
 
 def apply_guardrails(proposed: Dict[str, float], current: Dict[str, float], profile: dict,
                      universe: Iterable[str], *, hold: bool = False, nav: float = 1.0,
-                     nav_history: Iterable[float] = (), guardrails: str = "g2") -> dict:
+                     nav_history: Iterable[float] = (), guardrails: str = "g2",
+                     sector_mode: Optional[str] = None) -> dict:
     """Adjust or reject one proposal. Returns a GuardrailResult (see module docstring)."""
     if guardrails not in GUARDRAIL_VERSIONS:
         raise ValueError(f"unknown guardrails version {guardrails!r}")
     universe = list(universe)
     full = guardrails == "g2"
-    sec_caps = sector_limits(profile, universe) if full else {}
+    sec_caps = sector_limits(profile, universe, sector_mode) if full else {}
     dd = drawdown_state(nav, nav_history, profile) if full else None
     halted = bool(dd and dd["halted"])
     current = {t: float(v) for t, v in current.items()}
