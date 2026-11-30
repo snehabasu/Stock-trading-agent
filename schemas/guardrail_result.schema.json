@@ -1,0 +1,264 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GuardrailResult",
+  "description": "Deterministic guardrail outcome for one decision (H3 dataset). Written by src/guardrails.py.",
+  "type": "object",
+  "properties": {
+    "as_of": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "run": {
+      "type": "string"
+    },
+    "profile": {
+      "enum": [
+        "conservative",
+        "moderate",
+        "aggressive"
+      ]
+    },
+    "guardrails": {
+      "enum": [
+        "g1",
+        "g2"
+      ]
+    },
+    "input": {
+      "enum": [
+        "proposal",
+        "hold"
+      ]
+    },
+    "status": {
+      "enum": [
+        "accepted",
+        "adjusted",
+        "rejected"
+      ]
+    },
+    "hold_overridden": {
+      "type": "boolean"
+    },
+    "limits_over_turnover": {
+      "type": "boolean",
+      "description": "position/sector/cash limits forced turnover above max_turnover"
+    },
+    "proposed_weights": {
+      "type": "object",
+      "additionalProperties": {
+        "type": [
+          "number",
+          "string"
+        ]
+      }
+    },
+    "final_weights": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      }
+    },
+    "final_cash": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "turnover": {
+      "type": "number",
+      "minimum": 0
+    },
+    "sector_limits": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      }
+    },
+    "drawdown": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "nav": {
+          "type": "number"
+        },
+        "peak_nav": {
+          "type": "number"
+        },
+        "drawdown": {
+          "type": "number"
+        },
+        "limit": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "halted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "nav",
+        "peak_nav",
+        "drawdown",
+        "limit",
+        "halted"
+      ],
+      "additionalProperties": false
+    },
+    "violations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "rule": {
+            "enum": [
+              "non_finite",
+              "unknown_ticker",
+              "short",
+              "position_cap",
+              "sector_cap",
+              "leverage",
+              "cash_floor",
+              "drawdown_halt",
+              "turnover_cap"
+            ]
+          },
+          "subject": {
+            "type": "string",
+            "description": "ticker, sector, 'cash' or 'portfolio'"
+          },
+          "value": {
+            "type": [
+              "number",
+              "string"
+            ],
+            "description": "the offending value when the rule was checked (non-finite numbers as strings)"
+          },
+          "limit": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "action": {
+            "enum": [
+              "rejected",
+              "dropped",
+              "clipped",
+              "capped",
+              "scaled",
+              "blocked_buy",
+              "partial_step",
+              "tolerated_drift",
+              "none"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "rule",
+          "subject",
+          "value",
+          "limit",
+          "action",
+          "detail"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "draft_violations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "rule": {
+            "enum": [
+              "non_finite",
+              "unknown_ticker",
+              "short",
+              "position_cap",
+              "sector_cap",
+              "leverage",
+              "cash_floor",
+              "drawdown_halt",
+              "turnover_cap"
+            ]
+          },
+          "subject": {
+            "type": "string",
+            "description": "ticker, sector, 'cash' or 'portfolio'"
+          },
+          "value": {
+            "type": [
+              "number",
+              "string"
+            ],
+            "description": "the offending value when the rule was checked (non-finite numbers as strings)"
+          },
+          "limit": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "action": {
+            "enum": [
+              "rejected",
+              "dropped",
+              "clipped",
+              "capped",
+              "scaled",
+              "blocked_buy",
+              "partial_step",
+              "tolerated_drift",
+              "none"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "rule",
+          "subject",
+          "value",
+          "limit",
+          "action",
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "description": "rules the LLM's first draft broke (before the what-if review); action is 'none'"
+    },
+    "valid": {
+      "const": true
+    }
+  },
+  "required": [
+    "guardrails",
+    "input",
+    "status",
+    "hold_overridden",
+    "limits_over_turnover",
+    "proposed_weights",
+    "final_weights",
+    "final_cash",
+    "turnover",
+    "sector_limits",
+    "drawdown",
+    "violations",
+    "valid"
+  ],
+  "additionalProperties": false
+}

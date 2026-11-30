@@ -1,0 +1,91 @@
+{
+  "as_of": "2026-08-12T00:00:00Z",
+  "run": "all-news-named-moderate-decide-v4",
+  "profile": "moderate",
+  "guardrails": "g2",
+  "input": "proposal",
+  "proposed_weights": {
+    "AVGO": 0.15,
+    "JNJ": 0.1,
+    "MSFT": 0.2,
+    "NVDA": 0.25,
+    "ORCL": 0.1,
+    "PEP": 0.1,
+    "WFC": 0.05
+  },
+  "sector_limits": {},
+  "drawdown": {
+    "nav": 1.031,
+    "peak_nav": 1.04,
+    "drawdown": 0.008654,
+    "limit": 0.12,
+    "halted": false
+  },
+  "hold_overridden": false,
+  "limits_over_turnover": false,
+  "status": "adjusted",
+  "final_weights": {
+    "AVGO": 0.15,
+    "JNJ": 0.1,
+    "MSFT": 0.2,
+    "NVDA": 0.2,
+    "ORCL": 0.1,
+    "PEP": 0.1,
+    "WFC": 0.05
+  },
+  "final_cash": 0.1,
+  "turnover": 0.2,
+  "violations": [
+    {
+      "rule": "position_cap",
+      "subject": "NVDA",
+      "value": 0.25,
+      "limit": 0.2,
+      "action": "capped",
+      "detail": "NVDA: weight 0.2500 capped at max_position 0.20"
+    }
+  ],
+  "valid": true,
+  "draft_violations": [
+    {
+      "rule": "position_cap",
+      "subject": "MSFT",
+      "value": 0.25,
+      "limit": 0.2,
+      "action": "none",
+      "detail": "MSFT: weight 0.2500 exceeds max_position 0.20"
+    },
+    {
+      "rule": "position_cap",
+      "subject": "NVDA",
+      "value": 0.35,
+      "limit": 0.2,
+      "action": "none",
+      "detail": "NVDA: weight 0.3500 exceeds max_position 0.20"
+    },
+    {
+      "rule": "leverage",
+      "subject": "portfolio",
+      "value": 1.05,
+      "limit": 1.0,
+      "action": "none",
+      "detail": "weights sum to 1.0500 > 1 (no leverage)"
+    },
+    {
+      "rule": "cash_floor",
+      "subject": "cash",
+      "value": -0.05,
+      "limit": 0.1,
+      "action": "none",
+      "detail": "cash -0.0500 below min_cash 0.10"
+    },
+    {
+      "rule": "turnover_cap",
+      "subject": "portfolio",
+      "value": 0.4,
+      "limit": 0.35,
+      "action": "none",
+      "detail": "turnover 0.4000 exceeds max_turnover 0.35"
+    }
+  ]
+}

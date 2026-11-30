@@ -62,7 +62,7 @@ def canonical_ticker(symbol):
 
 # --- Decision agent (Task 3) -----------------------------------------------------
 DECISION_MODEL = "gemini-3.5-flash-lite"
-DECISION_PROMPT_VERSION = "decide-v3"
+DECISION_PROMPT_VERSION = "decide-v4"
 DECISION_USE_NEWS = True         # False = "same LLM without news" baseline / remove-news robustness test
 DECISION_MASK_ENTITIES = False   # True = anonymize names/tickers as CO01..CO15 (H2)
 DECISION_RISK_PROFILE = "moderate"
@@ -75,11 +75,39 @@ DECISION_REVIEW = "always"       # what-if review round: "always" | "on_violatio
 TRANSACTION_COST_BPS = 5.0       # per unit of traded notional, used by the what-if tool and tracker
 # Long-only. min_cash caps gross exposure; max_turnover is one-way, as a fraction of NAV per day;
 # vol_ceiling is annualized ex-ante volatility (a warning in the what-if tool, not enforced).
+# sector_cap = max weight per GICS sector (see SECTOR_CAP_MODE); max_drawdown = drawdown from the
+# rolling NAV peak that halts new buying (sells still allowed) until the portfolio is back inside it.
 RISK_PROFILES = {
-    "conservative": {"max_position": 0.10, "min_cash": 0.40, "max_turnover": 0.20, "vol_ceiling": 0.12},
-    "moderate": {"max_position": 0.20, "min_cash": 0.10, "max_turnover": 0.35, "vol_ceiling": 0.20},
-    "aggressive": {"max_position": 0.30, "min_cash": 0.00, "max_turnover": 0.60, "vol_ceiling": 0.30},
+    "conservative": {"max_position": 0.10, "min_cash": 0.40, "max_turnover": 0.20, "vol_ceiling": 0.12,
+                     "sector_cap": 0.25, "max_drawdown": 0.08},
+    "moderate": {"max_position": 0.20, "min_cash": 0.10, "max_turnover": 0.35, "vol_ceiling": 0.20,
+                 "sector_cap": 0.40, "max_drawdown": 0.12},
+    "aggressive": {"max_position": 0.30, "min_cash": 0.00, "max_turnover": 0.60, "vol_ceiling": 0.30,
+                   "sector_cap": 0.60, "max_drawdown": 0.20},
 }
+# The keys decide-v1..v3 were built with; their contexts show only these so cached prompts still match.
+LEGACY_RISK_KEYS = ("max_position", "min_cash", "max_turnover", "vol_ceiling")
+# GICS sectors of the frozen 15 (META is Communication Services here even though UNIVERSE_GROUPS puts it in tech).
+SECTORS = {
+    "AVGO": "Information Technology", "MSFT": "Information Technology", "NVDA": "Information Technology",
+    "ORCL": "Information Technology", "QCOM": "Information Technology",
+    "META": "Communication Services",
+    "AMGN": "Health Care", "JNJ": "Health Care", "LLY": "Health Care",
+    "BRK-B": "Financials", "MA": "Financials", "WFC": "Financials",
+    "CAT": "Industrials", "COST": "Consumer Staples", "PEP": "Consumer Staples",
+}
+assert sorted(SECTORS) == sorted(TICKERS)
+# How sector_cap applies. "off" (PK, 2026-11-30): it does not bear on the primary question (does
+# news help?), so it is disabled for now; switch it back on with one of the other modes.
+#   "off":             no sector cap (decide-v4 then shows no sector caps or sectors to the agent)
+#   "benchmark_floor": cap = max(sector_cap, the sector's equal-weight benchmark share in the run's universe)
+#   "strict":          cap = sector_cap everywhere
+#   "all_only":        sector cap only in the full 15-stock universe
+SECTOR_CAP_MODE = "off"
+DRAWDOWN_WINDOW = 20             # decisions in the rolling NAV peak used for the drawdown halt
+# Guardrail rules that reject a proposal outright (the portfolio is then left as it was) instead of
+# adjusting it. Rules not listed are repaired by projection onto the limits.
+REJECT_RULES = ("non_finite", "unknown_ticker")
 # Tech vs non-tech comparison on the frozen 15 (team choice 2026-11-23). META is GICS
 # Communication Services but grouped with tech here as a heavily covered platform company;
 # MA moved from IT to Financials in 2023 and is non-tech here.

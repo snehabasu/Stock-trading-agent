@@ -8,10 +8,24 @@ from typing import Dict, List
 
 import jsonschema
 
-from config import RISK_PROFILES
+from config import RISK_PROFILES, UNIVERSE_GROUPS
 from src.decision_agent import PROPOSAL_SCHEMA, out_of_band
 from src.market_features import trading_days
+from src.guardrails import DRIFT_BAND, check
 from src.what_if import violations
+
+
+def _recheck_g2(p, guard, row, cfg, profile) -> List[str]:
+    before = json.loads(row["portfolio_before_json"])["weights"]
+    kept = p["hold"] or guard["status"] == "rejected" and not guard["hold_overridden"]
+    universe = UNIVERSE_GROUPS[cfg.get("universe", "all")]
+    out = []
+    if {t: round(w, 6) for t, w in p["weights"].items()} != guard["final_weights"]:
+        out.append("proposal weights differ from the GuardrailResult")
+    breaches = check(p["weights"], before, profile, universe, sec_caps=guard["sector_limits"],
+                     halted=bool(guard["drawdown"] and guard["drawdown"]["halted"]) and not kept,
+                     slack=DRIFT_BAND if kept else 0.0, check_turnover=not kept and not guard["limits_over_turnover"])
+    return out + [b["detail"] for b in breaches]
 
 
 def audit_run(db, run_name: str, start: str = None, end: str = None) -> Dict:
@@ -41,9 +55,12 @@ def audit_run(db, run_name: str, start: str = None, end: str = None) -> Dict:
                 continue
             if abs(sum(p["weights"].values()) + p["cash"] - 1) > 1e-4:
                 problems.append(f"{day}: weights + cash != 1")
-            if p["hold"] and out_of_band(p["weights"], profile):
+            guard = json.loads(r["guardrail_json"]) if r.get("guardrail_json") else None
+            if guard and guard["guardrails"] == "g2":  # re-verify every rule from the logged GuardrailResult
+                problems += [f"{day}: {x}" for x in _recheck_g2(p, guard, r, cfg, profile)]
+            elif p["hold"] and out_of_band(p["weights"], profile):
                 problems.append(f"{day}: hold kept weights beyond the drift tolerance band")
-            if not p["hold"]:
+            elif not p["hold"]:
                 before = json.loads(r["portfolio_before_json"])["weights"]
                 v = violations(p["weights"], before, profile)
                 if any("limits beat turnover" in a for a in json.loads(r["adjustments_json"] or "[]")):

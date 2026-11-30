@@ -25,21 +25,24 @@ from typing import Dict, List, Optional
 from config import (DATE_SPLITS, DECISION_EVENT_LOOKBACK_DAYS, DECISION_MASK_ENTITIES, DECISION_MAX_EVENTS,
                     DECISION_MEMORY_SIZE, DECISION_MODEL, DECISION_PRICE_LOOKBACK_BARS, DECISION_PROMPT_VERSION,
                     DECISION_REVIEW, DECISION_RISK_PROFILE, DECISION_UNIVERSE, DECISION_USE_NEWS,
-                    EXTRACTOR_MODEL, RISK_PROFILES, TRANSACTION_COST_BPS, UNIVERSE_GROUPS)
+                    DRAWDOWN_WINDOW, EXTRACTOR_MODEL, LEGACY_RISK_KEYS, RISK_PROFILES, SECTORS,
+                    TRANSACTION_COST_BPS, UNIVERSE_GROUPS)
 from src.event_extractor import EXTRACTOR_PROMPT_VERSION
 from src.llm_client import LLMClient, LLMRequest, LLMValidationError, QuotaExhaustedError, RetriesExhaustedError
 from src.market_features import (PortfolioState, advance, bar_on_or_after, features, load_bars,
                                  trading_days)
 from src.masking import Masker
 from src.time_utils import now_utc
+from src.guardrails import DRIFT_BAND, apply_guardrails, check, drawdown_state, floor6, sector_limits
+from src.guardrails import out_of_band as _out_of_band
 from src.what_if import enforce, initial_deployment, violations, what_if
 
-DRIFT_BAND = 0.02  # a hold may keep weights that drifted up to 2 points past a limit
+LEGACY_PROMPTS = ("decide-v1", "decide-v2", "decide-v3")  # built before sector caps / drawdown halt
 
 
 def out_of_band(weights: Dict[str, float], risk: dict) -> bool:
-    return (any(w > risk["max_position"] + DRIFT_BAND for w in weights.values())
-            or 1 - sum(weights.values()) < risk["min_cash"] - DRIFT_BAND)
+    """Position/cash drift band (the g1 hold rule; g2 also checks sectors via src.guardrails)."""
+    return _out_of_band(weights, risk)
 
 
 PROPOSAL_FIELDS = ["as_of", "run", "hold", "weights", "cash", "rationale", "cited_article_ids"]
@@ -72,11 +75,18 @@ class DecisionConfig:
     max_events: int = DECISION_MAX_EVENTS
     memory_size: int = DECISION_MEMORY_SIZE
     price_lookback: int = DECISION_PRICE_LOOKBACK_BARS
+    guardrails: Optional[str] = None  # None = g1 for decide-v1..v3 (exact replay), g2 (every rule) after
+
+    @property
+    def guardrail_version(self) -> str:
+        return self.guardrails or ("g1" if self.prompt_version in LEGACY_PROMPTS else "g2")
 
     @property
     def run_name(self) -> str:
         parts = [self.universe, "news" if self.use_news else "nonews",
                  "masked" if self.mask else "named", self.profile, self.prompt_version]
+        if self.guardrails and self.guardrails != DecisionConfig(prompt_version=self.prompt_version).guardrail_version:
+            parts.append(self.guardrails)  # non-default guardrails get their own run
         # The default model keeps the original names so existing runs still match; any other
         # model gets its own run (separate decision_log rows, thesis memory and export file).
         if self.model != DECISION_MODEL:
@@ -90,6 +100,10 @@ class DecisionConfig:
     @property
     def risk(self) -> dict:
         return RISK_PROFILES[self.profile]
+
+    @property
+    def sector_caps(self) -> Dict[str, float]:
+        return sector_limits(self.risk, self.tickers) if self.guardrail_version == "g2" else {}
 
 
 PROMPTS = {
@@ -180,7 +194,45 @@ Decide:
 - cited_article_ids: {cite}
 
 Use only the information provided. Do not use outside knowledge about these companies or later events.""",
+    # v4 (guardrails g2): v3 plus the sector caps and drawdown halt that are now enforced, so the agent
+    # is told every limit it is held to; context adds market[].sector and portfolio.drawdown(_halt).
+    "decide-v4": """You are the decision agent of a long-only equity portfolio. Once per trading day, after the
+market close, you set target portfolio weights for the next session.
+
+Mandate: you are measured against a passive benchmark that holds every stock in `market` at equal
+weight and is fully invested. The neutral position is {neutral:.3f} of NAV per stock with cash at
+min_cash. Start from neutral and tilt: overweight stocks where the evidence is favourable, underweight
+or drop stocks where it is unfavourable. Cash above min_cash is an active bet against the whole market
+and needs a stated reason, like any other position. Sitting in cash without one is a failure of the mandate.
+
+You receive JSON with:
+- risk_profile: hard limits. max_position = max weight per stock; min_cash = minimum cash weight;
+  max_turnover = max one-way turnover per day (fraction of NAV); vol_ceiling = guidance for annualized
+  portfolio volatility. max_turnover governs rebalancing only: the initial deployment of an all-cash
+  portfolio is exempt, so on that day go straight to your full intended allocation in one step (every
+  other limit still applies). Do not ramp in over several days.{sector_rule} max_drawdown = the largest allowed fall of NAV from its
+  recent peak: while portfolio.drawdown_halt is true no position may be increased (sells are allowed).
+- portfolio: current weights (fractions of NAV) and cash. initial_deployment is true when the portfolio
+  is all cash and today's trades are therefore exempt from max_turnover. drawdown is the current fall
+  from the recent NAV peak.
+- market: {sector_field}recent returns and 20-day annualized volatility per stock (price levels are not given).
+- news_events: {news}
+- memory: your recent decisions, newest first, with the portfolio return since each one.
+{masking}
+Decide:
+- rationale: under 120 words. State the thesis behind each tilt you add, cut or keep. Stay consistent
+  with your memory unless new information changes the thesis, and say so when it does.
+- hold: true keeps the current portfolio unchanged (weights are then ignored). Every trade costs about
+  {cost:g} bps of the traded amount, so hold when the portfolio already matches your intended tilts and
+  nothing material has changed; do not hold a portfolio that is far from your intended allocation.
+- weights: target weight per stock; leave a stock out for no position. Cash = 1 - sum of weights.
+  Respect every risk_profile limit.
+- cited_article_ids: {cite}
+
+Use only the information provided. Do not use outside knowledge about these companies or later events.""",
 }
+
+_SECTOR_RULE = (" sector_caps = max total weight per\n  sector (each stock's sector is in `market`).")
 
 _NEWS_ON = ("point-in-time news events: article_id, ticker, headline, event_type, direction, horizon, "
             "confidence (that the direction is right) and age_days.")
@@ -228,6 +280,16 @@ class DecisionAgent:
         return advance(self.db, PortfolioState(before["weights"], before["nav"]), json.loads(prev["target_json"]),
                        prev["as_of"], prev["exec_day"], as_of)
 
+    def nav_history(self, as_of: str) -> List[float]:
+        """NAV at this run's last DRAWDOWN_WINDOW decisions before as_of, oldest first."""
+        with self.db.connect() as conn:
+            rows = conn.execute("""SELECT nav_before FROM decision_log WHERE run_name=? AND as_of<?
+                                   ORDER BY as_of DESC LIMIT ?""", (self.cfg.run_name, as_of, DRAWDOWN_WINDOW)).fetchall()
+        return [r["nav_before"] for r in reversed(rows)]
+
+    def drawdown(self, as_of: str, nav: float) -> dict:
+        return drawdown_state(nav, self.nav_history(as_of), self.cfg.risk)
+
     def memory(self, as_of: str, nav_now: float) -> List[dict]:
         with self.db.connect() as conn:
             rows = conn.execute("""SELECT as_of, nav_before, final_llm_json, target_json FROM decision_log
@@ -261,13 +323,26 @@ class DecisionAgent:
                  "confidence": e["confidence"],
                  "age_days": round((now - datetime.fromisoformat(e["available_at"].replace("Z", "+00:00")))
                                    .total_seconds() / 86400, 1)} for e in events]
-        context = {"risk_profile": self.cfg.risk,
+        legacy = self.cfg.prompt_version in LEGACY_PROMPTS
+        if legacy:  # keep v1..v3 contexts (and caches) unchanged
+            risk_shown = {k: self.cfg.risk[k] for k in LEGACY_RISK_KEYS}
+        else:
+            risk_shown = {k: v for k, v in self.cfg.risk.items() if k != "sector_cap"}
+            if self.cfg.sector_caps:  # SECTOR_CAP_MODE "off" shows no caps and no sectors
+                risk_shown["sector_caps"] = self.cfg.sector_caps
+                for row in market:
+                    row["sector"] = SECTORS[m.unticker(row["ticker"])]
+        context = {"risk_profile": risk_shown,
                    "portfolio": {"cash": round(state.cash, 4),
                                  "positions": [{"ticker": m.ticker(t), "weight": round(w, 4)}
                                                for t, w in sorted(state.weights.items())]},
                    "market": market}
         if self.cfg.prompt_version not in ("decide-v1", "decide-v2"):  # keep v1/v2 contexts (and caches) unchanged
             context["portfolio"]["initial_deployment"] = initial_deployment(state.weights)
+        if not legacy:
+            dd = self.drawdown(as_of, state.nav)
+            context["portfolio"]["drawdown"] = dd["drawdown"]
+            context["portfolio"]["drawdown_halt"] = dd["halted"]
         if self.cfg.use_news:
             context["news_events"] = news
         context["memory"] = self.memory(as_of, state.nav)
@@ -279,7 +354,9 @@ class DecisionAgent:
         neutral = (1 - self.cfg.risk["min_cash"]) / len(self.cfg.tickers)
         return PROMPTS[self.cfg.prompt_version].format(
             news=_NEWS_ON if self.cfg.use_news else _NEWS_OFF, cite=_CITE_ON if self.cfg.use_news else _CITE_OFF,
-            masking=_MASK_NOTE if self.cfg.mask else "", cost=TRANSACTION_COST_BPS, neutral=neutral)
+            masking=_MASK_NOTE if self.cfg.mask else "", cost=TRANSACTION_COST_BPS, neutral=neutral,
+            sector_rule=_SECTOR_RULE if self.cfg.sector_caps else "",
+            sector_field="sector, " if self.cfg.sector_caps else "")
 
     def _schema(self, visible: List[str], context_ids: List[str]) -> dict:
         cite_items = {"type": "string", "enum": context_ids} if context_ids else {"type": "string"}
@@ -327,11 +404,19 @@ class DecisionAgent:
                           visible, context_ids, "decide")
         hashes, versions = [draft.prompt_hash], {draft.model_version}
         draft_w = state.weights if draft.data["hold"] else self._weights(draft.data)
+        g2 = self.cfg.guardrail_version == "g2"
+        dd = self.drawdown(as_of, state.nav) if g2 else None
+        draft_breaches = check(draft_w, state.weights, self.cfg.risk, self.cfg.tickers, sec_caps=self.cfg.sector_caps,
+                               halted=bool(dd and dd["halted"]), slack=DRIFT_BAND if draft.data["hold"] else 0.0,
+                               check_turnover=not draft.data["hold"])
         wi = what_if(state.weights, draft_w, bars, self.cfg.risk)
         m = self.masker  # the agent sees the what-if in its own (possibly masked) namespace
         shown_wi = what_if({m.ticker(t): w for t, w in state.weights.items()},
                            {m.ticker(t): w for t, w in draft_w.items()},
                            {m.ticker(t): b for t, b in bars.items()}, self.cfg.risk)
+        if g2:  # every enforced rule, sector cap and drawdown halt included
+            wi["violations"] = [b["detail"] for b in draft_breaches]
+            shown_wi["violations"] = [m.text(b["detail"]) for b in draft_breaches]
         final = draft
         review = (not draft.data["hold"]) and (
             self.cfg.review == "always" or (self.cfg.review == "on_violation" and (wi["violations"] or wi["warnings"])))
@@ -344,14 +429,29 @@ class DecisionAgent:
             final = self._ask(prompt, visible, context_ids, "decide-review")
             hashes.append(final.prompt_hash); versions.add(final.model_version)
         hold = final.data["hold"]
-        if hold and out_of_band(state.weights, self.cfg.risk):
-            hold = False
-            target, adjustments = enforce(state.weights, state.weights, self.cfg.risk)
-            adjustments.insert(0, f"hold overridden: drift beyond the {DRIFT_BAND:.0%} tolerance band")
-        elif hold:
-            target, adjustments = dict(state.weights), []
+        proposed = dict(state.weights) if hold else self._weights(final.data)
+        guard = apply_guardrails(proposed, state.weights, self.cfg.risk, self.cfg.tickers, hold=hold,
+                                 nav=state.nav, nav_history=self.nav_history(as_of) if g2 else (),
+                                 guardrails=self.cfg.guardrail_version)
+        if not g2:  # g1: the original enforce() and its notes, unchanged (exact replay of v1..v3 runs)
+            if hold and out_of_band(state.weights, self.cfg.risk):
+                target, adjustments = enforce(state.weights, state.weights, self.cfg.risk)
+                adjustments.insert(0, f"hold overridden: drift beyond the {DRIFT_BAND:.0%} tolerance band")
+            elif hold:
+                target, adjustments = dict(state.weights), []
+            else:
+                target, adjustments = enforce(proposed, state.weights, self.cfg.risk)
         else:
-            target, adjustments = enforce(self._weights(final.data), state.weights, self.cfg.risk)
+            target = dict(guard["final_weights"])
+            adjustments = [v["detail"] for v in guard["violations"] if v["action"] != "tolerated_drift"]
+            if guard["hold_overridden"]:
+                adjustments.insert(0, f"hold overridden: drift beyond the {DRIFT_BAND:.0%} tolerance band")
+        hold = hold and not guard["hold_overridden"]
+        guard = {"as_of": as_of, "run": self.cfg.run_name, "profile": self.cfg.profile, **guard,
+                 "draft_violations": draft_breaches}
+        if not g2:  # g1 log describes what enforce() did; weights must agree exactly
+            guard["final_weights"] = floor6(target)
+            guard["final_cash"] = round(1 - sum(guard["final_weights"].values()), 6)
         ref = self.masker.unticker(visible[0]) if visible else self.cfg.tickers[0]
         exec_bar = bar_on_or_after(self.db, ref, as_of)
         exec_day = exec_bar["timestamp"][:10] if exec_bar else as_of[:10]
@@ -365,13 +465,14 @@ class DecisionAgent:
                 """INSERT OR REPLACE INTO decision_log (run_name, as_of, exec_day, config_json, model, model_version,
                    prompt_version, portfolio_before_json, nav_before, context_article_ids_json, draft_json,
                    what_if_json, final_llm_json, adjustments_json, proposal_json, target_json, prompt_hashes_json,
-                   created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   created_at, guardrail_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (self.cfg.run_name, as_of, exec_day, json.dumps(asdict(self.cfg)), self.cfg.model,
                  ",".join(sorted(v for v in versions if v)), self.cfg.prompt_version,
                  json.dumps({"weights": state.weights, "nav": state.nav}), state.nav, json.dumps(context_ids),
                  json.dumps(draft.data), json.dumps(wi), json.dumps(final.data), json.dumps(adjustments),
-                 json.dumps(proposal), json.dumps(target), json.dumps(hashes), now_utc()))
+                 json.dumps(proposal), json.dumps(target), json.dumps(hashes), now_utc(), json.dumps(guard)))
         return {"proposal": proposal, "reviewed": review, "adjustments": adjustments, "what_if": wi,
+                "guardrail": guard,
                 "api_calls": self.llm.api_calls, "cache_hits": self.llm.cache_hits}
 
 
@@ -409,6 +510,7 @@ def run_decisions(db, llm: LLMClient, cfg: DecisionConfig, start: str, end: str,
         if on_day:
             on_day(d, r)
     export_run(db, cfg.run_name, out_dir / f"{cfg.run_name}.jsonl")
+    export_guardrails(db, cfg.run_name, out_dir.parent / "guardrails" / f"{cfg.run_name}.jsonl")
     return results
 
 
@@ -418,4 +520,14 @@ def export_run(db, run_name: str, path: Path) -> Path:
         rows = conn.execute("SELECT proposal_json FROM decision_log WHERE run_name=? ORDER BY as_of",
                             (run_name,)).fetchall()
     path.write_text("".join(r["proposal_json"] + "\n" for r in rows))
+    return path
+
+
+def export_guardrails(db, run_name: str, path: Path) -> Path:
+    """One GuardrailResult per decision (the H3 dataset); rows logged before guardrail_json existed are skipped."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with db.connect() as conn:
+        rows = conn.execute("""SELECT guardrail_json FROM decision_log WHERE run_name=? AND guardrail_json IS NOT NULL
+                               ORDER BY as_of""", (run_name,)).fetchall()
+    path.write_text("".join(r["guardrail_json"] + "\n" for r in rows))
     return path

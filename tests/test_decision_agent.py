@@ -284,8 +284,8 @@ def test_other_decision_model_gets_its_own_run(tmp_path, db):
     fake = FakeGemini()
     base = DecisionConfig()
     alt = DecisionConfig(model="gemini-3.8-flash")
-    assert base.run_name == "all-news-named-moderate-decide-v3"
-    assert alt.run_name == "all-news-named-moderate-decide-v3-gemini-3.8-flash"
+    assert base.run_name == "all-news-named-moderate-decide-v4"
+    assert alt.run_name == "all-news-named-moderate-decide-v4-gemini-3.8-flash"
     run_decisions(db, llm(tmp_path, fake), base, "2026-08-03", "2026-08-05", out_dir=tmp_path / "d")
     run_decisions(db, llm(tmp_path, fake), alt, "2026-08-03", "2026-08-05", out_dir=tmp_path / "d")
     with db.connect() as conn:
@@ -296,3 +296,69 @@ def test_other_decision_model_gets_its_own_run(tmp_path, db):
     assert got[base.run_name][0] == base.model and got[base.run_name][2] == 3
     assert audit_run(db, alt.run_name)["problems"] == []
     assert (tmp_path / "d" / f"{alt.run_name}.jsonl").exists()
+
+
+# ---------- guardrails in the agent (Task 4 / H3) ----------
+def test_v4_logs_guardrail_result_per_decision_and_exports_it(tmp_path, db):
+    schema = json.load(open("schemas/guardrail_result.schema.json"))
+    cfg = DecisionConfig()
+    assert cfg.prompt_version == "decide-v4" and cfg.guardrail_version == "g2"
+    out = run_decisions(db, llm(tmp_path, FakeGemini()), cfg, "2026-08-03", "2026-08-07", out_dir=tmp_path / "dec")
+    for r in out:
+        g = r["guardrail"]
+        jsonschema.validate(g, schema)
+        assert g["run"] == cfg.run_name and g["final_weights"] == r["proposal"]["weights"]
+    day2 = out[1]["guardrail"]  # fake drafts 30% MSFT: the draft breach is logged for H3
+    assert any(v["rule"] == "position_cap" and v["subject"] == "MSFT" for v in day2["draft_violations"])
+    lines = (tmp_path / "guardrails" / f"{cfg.run_name}.jsonl").read_text().splitlines()
+    assert len(lines) == 5 and json.loads(lines[1])["as_of"] == "2026-08-04T00:00:00Z"
+    assert audit_run(db, cfg.run_name)["problems"] == []
+
+
+def test_v4_context_with_sector_cap_off_shows_no_sectors(tmp_path, db):
+    agent = DecisionAgent(db, llm(tmp_path, FakeGemini()), DecisionConfig())
+    assert "sector" not in agent._system() and "drawdown_halt" in agent._system()
+    ctx, *_ = agent.build_context("2026-08-03T00:00:00Z", agent.portfolio_at("2026-08-03T00:00:00Z"))
+    assert "sector_caps" not in ctx["risk_profile"] and all("sector" not in m for m in ctx["market"])
+    assert ctx["risk_profile"]["max_drawdown"] == 0.12 and ctx["portfolio"]["drawdown_halt"] is False
+
+
+def test_v4_context_shows_sector_caps_sectors_and_drawdown(tmp_path, db, monkeypatch):
+    import config
+    monkeypatch.setattr(config, "SECTOR_CAP_MODE", "benchmark_floor")
+    agent = DecisionAgent(db, llm(tmp_path, FakeGemini()), DecisionConfig())
+    system = agent._system()
+    assert "sector_caps" in system and "drawdown_halt" in system
+    ctx, *_ = agent.build_context("2026-08-03T00:00:00Z", agent.portfolio_at("2026-08-03T00:00:00Z"))
+    assert ctx["risk_profile"]["sector_caps"]["Information Technology"] == 0.4
+    assert "sector_cap" not in ctx["risk_profile"] and ctx["risk_profile"]["max_drawdown"] == 0.12
+    assert {m["ticker"]: m["sector"] for m in ctx["market"]}["WFC"] == "Financials"
+    assert ctx["portfolio"]["drawdown"] == 0 and ctx["portfolio"]["drawdown_halt"] is False
+    masked = DecisionAgent(db, llm(tmp_path, FakeGemini()), DecisionConfig(mask=True))
+    mctx, *_ = masked.build_context("2026-08-03T00:00:00Z", masked.portfolio_at("2026-08-03T00:00:00Z"))
+    assert all(m["ticker"].startswith("CO") and m["sector"] for m in mctx["market"])
+
+
+def test_v1_to_v3_keep_legacy_risk_context_and_g1_guardrails(tmp_path, db):
+    from config import LEGACY_RISK_KEYS
+    for v in ("decide-v1", "decide-v2", "decide-v3"):
+        cfg = DecisionConfig(prompt_version=v)
+        assert cfg.guardrail_version == "g1" and cfg.run_name.endswith(v)
+        agent = DecisionAgent(db, llm(tmp_path, FakeGemini()), cfg)
+        ctx, *_ = agent.build_context("2026-08-03T21:00:00Z", agent.portfolio_at("2026-08-03T21:00:00Z"))
+        assert list(ctx["risk_profile"]) == list(LEGACY_RISK_KEYS)
+        assert "drawdown" not in ctx["portfolio"] and all("sector" not in m for m in ctx["market"])
+    assert DecisionConfig(prompt_version="decide-v3", guardrails="g2").run_name.endswith("decide-v3-g2")
+
+
+def test_drawdown_halt_blocks_agent_buys(tmp_path, db):
+    cfg = DecisionConfig()
+    run_decisions(db, llm(tmp_path, FakeGemini()), cfg, "2026-08-03", "2026-08-03", out_dir=tmp_path / "d")
+    with db.connect() as c:  # pretend the run once stood 20% higher, so today is a 17% drawdown
+        c.execute("UPDATE decision_log SET nav_before=1.2 WHERE run_name=?", (cfg.run_name,))
+    agent = DecisionAgent(db, llm(tmp_path, FakeGemini()), cfg)
+    r = agent.decide("2026-08-04T00:00:00Z")
+    g = r["guardrail"]
+    assert g["drawdown"]["halted"] and any(v["rule"] == "drawdown_halt" for v in g["violations"])
+    before = agent.portfolio_at("2026-08-04T00:00:00Z").weights
+    assert all(w <= before.get(t, 0) + 1e-6 for t, w in r["proposal"]["weights"].items())
