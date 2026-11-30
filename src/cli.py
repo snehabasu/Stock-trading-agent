@@ -7,7 +7,7 @@ from src.database import Database
 
 INGEST = ["init-db", "backfill", "update", "coverage"]
 LLM = ["run-day", "run-window", "run-range", "label-sample", "label-eval", "estimate-calls", "cache-stats",
-       "decide", "audit-decisions", "evaluate-runs"]
+       "decide", "audit-decisions", "evaluate-runs", "backtest"]
 
 def main():
     p=argparse.ArgumentParser()
@@ -27,6 +27,11 @@ def main():
     p.add_argument("--allow-test",action="store_true",help="decide: allow test-split dates (final evaluation only)")
     p.add_argument("--run",default=None,action="append",
                    help="audit-decisions/evaluate-runs: run name (repeatable for evaluate-runs; default: from the flags above)")
+    p.add_argument("--hold-mode",default="no_trade",choices=["no_trade","rebalance"],
+                   help="backtest: no_trade = a hold trades nothing; rebalance = paper-tracker convention")
+    p.add_argument("--mark-through",default=None,help="backtest: keep marking the last portfolio to this date")
+    p.add_argument("--decisions-dir",default="data/decisions",help="backtest: stored proposals (<run>.jsonl)")
+    p.add_argument("--reconcile",action="store_true",help="backtest: compare NAVs with the paper tracker (needs decision_log)")
     p.add_argument("--live",action="store_true",help="also require ingested_at <= window end")
     p.add_argument("--relevance-rate",type=float,default=0.5)
     p.add_argument("--articles-per-day",type=float,default=None)
@@ -75,6 +80,8 @@ def run_llm(a, db):
     if a.command=="evaluate-runs":
         from src.evaluate_runs import evaluate, format_evaluation
         print(format_evaluation(evaluate(db,a.run or [decision_config(a).run_name],a.start,a.end))); return
+    if a.command=="backtest":
+        return run_backtest(a, db)
     from src.llm_client import ResponseCache, build_llm_client
     s=load_llm_settings()
     if a.command=="cache-stats":
@@ -112,6 +119,21 @@ def run_llm(a, db):
           f"{result['pairs_triaged']} pairs triaged, {result['pairs_relevant']} relevant, "
           f"{len(result['events'])} events; API calls={result['api_calls']}, cache hits={result['cache_hits']}",
           flush=True, file=__import__("sys").stderr)
+
+def run_backtest(a, db):
+    from src.backtester import backtest, format_results, load_run, reconcile, write_csv
+    out_dir=Path(a.out or "data/backtests")
+    results,recon=[],{}
+    for run in a.run or [decision_config(a).run_name]:
+        r=backtest(db,load_run(db,run,a.decisions_dir),run=run,hold_mode=a.hold_mode,
+                   mark_through=a.mark_through,start=a.start,end=a.end)
+        write_csv(r,out_dir/f"{run}.csv"); results.append(r)
+        if a.reconcile:
+            from src.evaluate_runs import nav_series
+            recon[run]=reconcile(r,nav_series(db,run,a.start,a.end))
+    print(format_results(results,recon))
+    print(f"\nDaily NAV written to {out_dir}/<run>.csv")
+    raise SystemExit(1 if any(r["problems"] for r in results) else 0)
 
 def decision_config(a):
     from dataclasses import replace
