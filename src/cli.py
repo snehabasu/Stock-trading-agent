@@ -142,7 +142,7 @@ def run_backtest(a, db):
         r=backtest(db,load_run(db,run,a.decisions_dir),run=run,hold_mode=a.hold_mode,
                    mark_through=a.mark_through,start=a.start,end=a.end)
         write_csv(r,out_dir/f"{run}.csv"); results.append(r)
-        if a.reconcile:
+        if a.reconcile and "-baseline-" not in run:  # baselines have no paper-tracker rows to reconcile against
             from src.evaluate_runs import nav_series
             recon[run]=reconcile(r,nav_series(db,run,a.start,a.end))
     print(format_results(results,recon))
