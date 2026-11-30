@@ -75,8 +75,13 @@ class DecisionConfig:
 
     @property
     def run_name(self) -> str:
-        return "-".join([self.universe, "news" if self.use_news else "nonews",
-                         "masked" if self.mask else "named", self.profile, self.prompt_version])
+        parts = [self.universe, "news" if self.use_news else "nonews",
+                 "masked" if self.mask else "named", self.profile, self.prompt_version]
+        # The default model keeps the original names so existing runs still match; any other
+        # model gets its own run (separate decision_log rows, thesis memory and export file).
+        if self.model != DECISION_MODEL:
+            parts.append(self.model)
+        return "-".join(parts)
 
     @property
     def tickers(self) -> List[str]:

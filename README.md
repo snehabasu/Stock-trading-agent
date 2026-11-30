@@ -109,6 +109,16 @@ python -m src.cli evaluate-runs --start 2026-08-01 --end 2026-09-30 \
   | non_tech, no news | -3.63% | -1.90% | -1.72% | -2.09 | 90% | 83% |
 
   News effect (news minus no-news): tech -0.16% (t = -0.08), non_tech +1.01% (t = +0.47); neither is significant over 42 days. Most of the negative excess is the 10% `min_cash` against a fully invested benchmark. Known issue: the v2 prompt does not tell the model the initial deployment is exempt from `max_turnover`, so non_tech-news ramped in over 6 days (both non_tech runs earned about the same over that stretch); fix in the next prompt version before the test-split run.
+- **Decision-model check:** `--decision-model gemini-3.8-flash` (on `decide`, `audit-decisions`, `evaluate-runs`) swaps only the decision LLM; events still come from `EXTRACTOR_MODEL`, so the comparison isolates the decision step. A non-default model is appended to the run name (e.g. `tech-news-named-moderate-decide-v2-gemini-3.8-flash`), so it never shares memory or log rows with the Flash-Lite runs. Before using a model, confirm on its Google model card that the knowledge cutoff is before 2026-05-01 (3.8 Flash: reported March 2026, checked 2026-11-30 via third-party sources only) and check its free-tier daily quota in AI Studio.
+  ```bash
+  for u in tech non_tech; do
+    python -m src.cli decide --start 2026-08-01 --end 2026-09-30 --universe $u --decision-model gemini-3.8-flash
+    python -m src.cli audit-decisions --start 2026-08-01 --end 2026-09-30 --universe $u --decision-model gemini-3.8-flash
+  done
+  python -m src.cli evaluate-runs --start 2026-08-01 --end 2026-09-30 \
+    --run tech-news-named-moderate-decide-v2 --run tech-news-named-moderate-decide-v2-gemini-3.8-flash \
+    --run non_tech-news-named-moderate-decide-v2 --run non_tech-news-named-moderate-decide-v2-gemini-3.8-flash
+  ```
 - **Tuning on validation only:** `decide` refuses any range overlapping the test split unless `--allow-test` is passed.
 - **Audit** checks every trading day has a schema-valid Proposal within limits, and every cited article was shown to the agent and was published (and any known update made) before the decision time.
 - The paper tracker in `src/market_features.py` (overnight drift, fills at the open, 5 bps cost) only feeds the agent's portfolio and memory; Punit's backtester is the authoritative P&L.
