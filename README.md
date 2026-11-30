@@ -24,6 +24,23 @@ python -m src.cli coverage
 ```
 For daily updates, pass a narrow start date: `python -m src.cli update --start YYYY-MM-DD`.
 
+## Reproduce everything (one command)
+From a fresh clone with a filled `.env` (Alpaca keys + `GEMINI_API_KEY`):
+```bash
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\\Scripts\\activate
+pip install -r requirements.txt                       # pins google-genai below 3
+python scripts/reproduce.py                           # validation split, every stage
+```
+Stages, in order: `init-db`, `tests` (pytest), `backfill` (news from 2026-04-29 and bars for the 15 tickers plus SPY, then `coverage`), `events` (`run-range` over the decision window plus the 3-day event lookback), `decide` (the 8 decide-v4 runs: tech/non_tech x news/no-news x named/masked), `audit` (`audit-decisions` for each), `evaluate` (`evaluate-runs` on all 8), `baselines` (SPY, momentum, sentiment per universe), `backtest` (`--reconcile --ci`, one table per universe with its 4 agent runs and the baselines), `label-eval`.
+
+- `--dry-run` prints every command without running anything.
+- `--from <stage>` resumes; `--only <stage>` (repeatable) runs single stages; `--skip-tests`; `--keep-going` continues past a failing audit or backtest check.
+- All LLM calls go through the response cache, so a rerun or resume after a quota stop makes no repeat calls.
+- Output: `results/<split>/NN-<stage>.log` per stage and `results/<split>/manifest.json` (git commit, dirty flag, package versions, models, prompt version, run names). Proposals land in `data/decisions/`, NAVs in `data/backtests/`.
+- **Test split** (2026-10-01..2026-11-20) never runs by default. It is on hold until the team signs off and should run once: `python scripts/reproduce.py --split test --confirm-test` (passes `--allow-test` to `decide`).
+- **Robustness variants** (shuffle/contradict/duplicate news) plug in through `ROBUSTNESS_VARIANTS` at the top of `scripts/reproduce.py`; once registered, a `robustness` stage runs decide + audit for each news run with the variant flags and backtests it against its unperturbed twin.
+- **Frozen tag:** results are reported against a tagged commit. After the final run, tag the commit recorded in the manifest (for example `git tag -a repro-v1 <commit> && git push origin repro-v1`); the script itself never creates tags.
+
 ## Sneha's interface
 ```python
 from datetime import datetime, timezone

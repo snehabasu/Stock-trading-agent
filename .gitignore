@@ -7,3 +7,4 @@ data/*.sqlite
 data/*.db
 data/llm_cache/
 .DS_Store
+results/
