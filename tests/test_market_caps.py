@@ -8,8 +8,8 @@ from src.backtester import backtest, load_run
 from src.baselines import cap_weights, generate, run_name, write_jsonl
 from src.coverage_report import END, START, coverage_markdown, build_coverage_report, write_manifest_section
 from src.database import Database
-from src.market_caps import (SHARE_COLS, caps_at, fetch_shares, fetch_splits, load_shares, share_rows_from_facts,
-                             shares_at, split_factor, write_csv)
+from src.market_caps import (SHARE_COLS, caps_at, cover_count_from_ixbrl, fetch_shares, fetch_splits, load_shares,
+                             share_rows_from_facts, shares_at, split_factor, write_csv)
 from src.market_features import PortfolioState
 from tests.helpers import make_news
 from tests.test_baselines import DAYS, TECH, _bar
@@ -42,9 +42,10 @@ def test_share_rows_keep_periodic_reports_and_concepts():
                                                 cs=[_fact(7.3e9, "2026-06-30", "2026-07-29")]))
     assert [(r["concept"], r["shares"]) for r in rows] == [("dei:EntityCommonStockSharesOutstanding", 7.4e9),
                                                           ("us-gaap:CommonStockSharesOutstanding", 7.3e9)]   # 8-K dropped
-    brk = share_rows_from_facts("BRK-B", _facts(dei=[_fact(1, "2026-07-20", "2026-08-01")],
-                                                wa=[_fact(1.4e6, "2026-06-30", "2026-08-01", start="2026-04-01")]))
-    assert len(brk) == 1 and brk[0]["multiplier"] == 1500.0           # only the Class A equivalent count
+    ma = share_rows_from_facts("MA", _facts(dei=[_fact(1.2e8, "2010-10-27", "2010-11-02")],
+                                            wa=[_fact(9.08e8, "2026-09-30", "2026-10-29", start="2026-07-01")]))
+    assert [(r["concept"], r["shares"]) for r in ma] == [("us-gaap:WeightedAverageNumberOfSharesOutstandingBasic", 9.08e8)]
+    assert share_rows_from_facts("BRK-B", _facts(wa=[_fact(1.6e6, "2015-09-30", "2015-11-06")])) == []  # read per filing
 
 
 def test_shares_known_only_after_filing_day():
@@ -197,3 +198,65 @@ def test_portfolio_state_schema_and_sample():
     assert rec["cash"] == pytest.approx(0.65)
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({"weights": {"MSFT": 1.2}, "nav": 1.0}, schema)
+
+
+def test_stale_share_counts_are_ignored():
+    shares = {"X": [_share("X", 5, "2025-06-30", "2025-07-20"),
+                    _share("X", 7, "2026-03-31", "2026-04-20", concept="us-gaap:CommonStockSharesOutstanding")]}
+    assert shares_at("X", "2026-05-01T00:00:00Z", shares)["shares"] == 5          # 305 days old: still usable
+    assert shares_at("X", "2026-08-15T00:00:00Z", shares)["shares"] == 7          # 411 days: falls back
+    assert shares_at("X", "2027-06-01T00:00:00Z", shares) is None                  # everything stale: no cap
+    assert shares_at("X", "2026-08-15T00:00:00Z", shares, max_age_days=500)["shares"] == 5
+
+
+def _ctx(cid, member, instant):
+    return (f'<xbrli:context id="{cid}"><xbrli:entity><xbrli:segment><xbrldi:explicitMember '
+            f'dimension="us-gaap:StatementClassOfStockAxis">{member}</xbrldi:explicitMember></xbrli:segment>'
+            f'</xbrli:entity><xbrli:period><xbrli:instant>{instant}</xbrli:instant></xbrli:period></xbrli:context>')
+
+
+def _cover(a="480,476", b="1,403,805,594", instant="2026-10-28"):
+    return ("<html>" + _ctx("CA", "us-gaap:CommonClassAMember", instant) + _ctx("CB", "us-gaap:CommonClassBMember", instant)
+            + f'<ix:nonFraction id="f1" contextRef="CA" name="dei:EntityCommonStockSharesOutstanding" unitRef="U" '
+              f'decimals="INF">{a}</ix:nonFraction>'
+            + f'<ix:nonFraction name="dei:EntityCommonStockSharesOutstanding" contextRef="CB" unitRef="U">{b}</ix:nonFraction>'
+            + '<ix:nonFraction name="us-gaap:Revenues" contextRef="CA" scale="6">9</ix:nonFraction></html>')
+
+
+BRK_W = {"us-gaap:CommonClassAMember": 1500.0, "us-gaap:CommonClassBMember": 1.0}
+
+
+def test_cover_count_sums_classes_in_class_b_shares():
+    shares, day = cover_count_from_ixbrl(_cover(), BRK_W)
+    assert day == "2026-10-28" and shares == 480476 * 1500 + 1403805594
+    assert cover_count_from_ixbrl(_cover().replace('contextRef="CB"', 'contextRef="ZZ"'), BRK_W) is None  # class missing
+
+
+class _FakeSecFilings:
+    def __init__(self, html):
+        self.html, self.urls = html, []
+
+    def ciks(self):
+        return {}
+
+    def get_json(self, url):
+        self.urls.append(url)
+        return {"filings": {"recent": {"form": ["10-Q", "8-K", "10-Q"], "filingDate": ["2026-11-09", "2026-10-01", "2023-11-06"],
+                                       "accessionNumber": ["0001-26-1", "0001-26-2", "0001-23-3"],
+                                       "primaryDocument": ["brka-20260930.htm", "x.htm", "old.htm"]}}}
+
+    def get_text(self, url):
+        self.urls.append(url)
+        return self.html
+
+
+def test_fetch_shares_reads_berkshire_cover_pages():
+    sec = _FakeSecFilings(_cover())
+    rows, warnings = fetch_shares(sec, ["BRK-B"])
+    assert not any("no per-class" in w for w in warnings) and len(rows) == 1      # 8-K and pre-2024 filing skipped
+    r = rows[0]
+    assert r["concept"] == "cover:EntityCommonStockSharesOutstandingByClass" and r["filed"] == "2026-11-09"
+    assert r["end"] == "2026-10-28" and r["shares"] == 480476 * 1500 + 1403805594 and r["accn"] == "0001-26-1"
+    assert "submissions/CIK0001067983" in sec.urls[0] and sec.urls[1].endswith("/1067983/0001261/brka-20260930.htm")
+    _, warnings = fetch_shares(_FakeSecFilings("<html></html>"), ["BRK-B"])
+    assert any("no per-class" in w for w in warnings) and any("no share counts" in w for w in warnings)
