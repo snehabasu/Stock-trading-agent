@@ -239,3 +239,20 @@ python -m src.cli review-score --key data/reviews/round1/key_DO_NOT_OPEN.csv \
 - **Sector caps are off for now** (`SECTOR_CAP_MODE = "off"`, PK 2026-11-30): they do not bear on the primary question (does news help?). With `"off"`, decide-v4 shows no sector caps or sectors to the agent. Set `"benchmark_floor"` to turn them back on: a sector's cap is the larger of the profile cap and its equal-weight benchmark share in the run's universe, so a tech run can still hold its benchmark (IT cap 75% at moderate, since 5 of the 6 tech names are IT). `config.SECTORS` holds the GICS map (META = Communication Services).
 - After the adjustments, the final weights are checked against every rule again. A breach raises `GuardrailError` instead of trading. A fuzz test sends 1,000 random bad proposals through without producing an invalid portfolio.
 - **Replay:** `decide-v1`..`v3` default to `guardrails="g1"` (the original `enforce()` with unchanged prompts and contexts), so cached v2/v3 runs replay with identical prompts and weights. `decide-v4` uses `g2` (every rule). `DecisionConfig(guardrails="g2")` on an older prompt gets its own run name (`...-decide-v3-g2`).
+
+## Alpaca paper trading (Task 5, live demo)
+`python -m src.cli paper-trade` runs one trading day: it refreshes news and bars for the last days and runs triage/extraction on them, reads the Alpaca **paper** account as the current portfolio, runs the decision agent (decide-v4, guardrails applied) for `as_of = today 00:00 UTC`, turns the target weights into market orders (sells first, trades under $25 skipped, exits close every share) and prints them. Nothing is sent unless you add `--submit`.
+
+```
+python -m src.cli paper-trade              # dry run: prints the decision and the orders
+python -m src.cli paper-trade --submit     # sends them to the paper account
+python -m src.cli paper-status             # equity and positions; appends today's equity to data/paper_trading/nav.csv
+```
+- Run it before the 9:30 ET open so orders fill at the open, like the backtest. During market hours it warns and fills at current prices; after the close it refuses.
+- Paper only: the trading URL must be `https://paper-api.alpaca.markets` (`ALPACA_TRADING_URL`, default). A live URL is refused before any request.
+- Keys: `ALPACA_API_KEY`/`ALPACA_API_SECRET`, or `ALPACA_PAPER_API_KEY`/`ALPACA_PAPER_API_SECRET` if the paper account has its own keys.
+- Once a day: every order carries `client_order_id = sta-<day>-<ticker>-<side>-<run hash>`, and a second `--submit` the same day sees them and sends nothing.
+- The run is named `<usual run name>-live` (e.g. `all-news-named-moderate-decide-v4-live`), so it never shares decision_log rows with backtests. The usual `--universe/--profile/--no-news/--mask` flags apply; one paper account holds one portfolio.
+- Logs: `data/paper_trading/<run>/<day>.json` (account, portfolio before, proposal, guardrail notes, orders and Alpaca's replies), plus `data/decisions/<run>.jsonl` and `data/guardrails/<run>.jsonl` as for other runs.
+- Refused: test-split dates, closed days (nothing to do), positions outside the universe, short positions.
+- A handful of trading days is a demo, not evidence.
