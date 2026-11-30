@@ -24,6 +24,9 @@ def main():
     p.add_argument("--mask",action="store_true",help="decide: anonymize companies and tickers (H2)")
     p.add_argument("--profile",default=None,help="decide: risk profile (conservative|moderate|aggressive)")
     p.add_argument("--universe",default=None,help="decide: universe group (all|tech|non_tech)")
+    p.add_argument("--decision-model",default=None,
+                   help="decide/audit-decisions/evaluate-runs: decision LLM (default: config.DECISION_MODEL); "
+                        "events still come from config.EXTRACTOR_MODEL")
     p.add_argument("--allow-test",action="store_true",help="decide: allow test-split dates (final evaluation only)")
     p.add_argument("--run",default=None,action="append",
                    help="audit-decisions/evaluate-runs: run name (repeatable for evaluate-runs; default: from the flags above)")
@@ -122,6 +125,7 @@ def decision_config(a):
     if a.mask: over["mask"]=True
     if a.profile: over["profile"]=a.profile
     if a.universe: over["universe"]=a.universe
+    if a.decision_model: over["model"]=a.decision_model
     return replace(cfg,**over)
 
 def run_decide(a, db, llm):
