@@ -254,3 +254,21 @@ def test_evaluate_runs_benchmark_and_news_pairing(tmp_path, db):
     assert 0 < m["avg_invested"] <= 0.9 + 1e-9
     assert len(r["news_vs_nonews"]) == 1 and r["news_vs_nonews"][0]["a"] == news.run_name
     assert "News effect" in format_evaluation(r)
+
+
+def test_other_decision_model_gets_its_own_run(tmp_path, db):
+    fake = FakeGemini()
+    base = DecisionConfig()
+    alt = DecisionConfig(model="gemini-3.8-flash")
+    assert base.run_name == "all-news-named-moderate-decide-v2"
+    assert alt.run_name == "all-news-named-moderate-decide-v2-gemini-3.8-flash"
+    run_decisions(db, llm(tmp_path, fake), base, "2026-08-03", "2026-08-05", out_dir=tmp_path / "d")
+    run_decisions(db, llm(tmp_path, fake), alt, "2026-08-03", "2026-08-05", out_dir=tmp_path / "d")
+    with db.connect() as conn:
+        rows = conn.execute("SELECT run_name, model, model_version, COUNT(*) n FROM decision_log "
+                            "GROUP BY run_name").fetchall()
+    got = {r["run_name"]: (r["model"], r["model_version"], r["n"]) for r in rows}
+    assert got[alt.run_name] == ("gemini-3.8-flash", "gemini-3.8-flash", 3)
+    assert got[base.run_name][0] == base.model and got[base.run_name][2] == 3
+    assert audit_run(db, alt.run_name)["problems"] == []
+    assert (tmp_path / "d" / f"{alt.run_name}.jsonl").exists()
