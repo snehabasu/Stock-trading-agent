@@ -154,6 +154,14 @@ python -m src.cli backtest --ci --run tech-news-named-moderate-decide-v3 --run t
 ```
 `--ci` (`src/bootstrap.py`) adds 95% intervals from a circular moving-block bootstrap (blocks of 5 sessions, 10,000 seeded resamples; `--block`, `--samples-ci` override): per run, total return and Sharpe, and excess over the run's equal-weight benchmark; then the news effect (news minus no-news) and every agent run minus every baseline run, as paired differences in compounded total return and in mean daily return with two-sided bootstrap p-values. Paired comparisons resample both runs on the same days, so the shared market move cancels. Blocks keep the autocorrelation that holds and slow rebalancing create; i.i.d. resampling would make the intervals too narrow. With ~40 validation days expect wide intervals: report them, do not read significance into point estimates.
 
+## Human review rubric
+`docs/review_rubric.md` scores the agent's reasoning by hand (1 to 5 anchors), next to the return numbers. `src/review_rubric.py` samples the same trading days from each news run and its no-news twin and writes two shuffled sheets plus a key: `reasoning.csv` (blind: rationale and weights only; coherence, specificity, risk awareness, continuity, overall) and `evidence.csv` (cited and shown articles; faithfulness, citation relevance, coverage of material news, and a count of unsupported company claims that also applies to no-news rows). Humans fill the sheets; `review-score` reports means by condition, the paired news-minus-no-news difference with a sign-flip p-value, and inter-rater agreement (weighted kappa).
+```bash
+python -m src.cli review-sample --out data/reviews/round1            # needs the market DB to show article headlines
+python -m src.cli review-score --key data/reviews/round1/key_DO_NOT_OPEN.csv \
+  --sheet data/reviews/round1/reasoning_PK.csv --sheet data/reviews/round1/evidence_PK.csv
+```
+
 ## Risk guardrails (Task 4, H3 dataset)
 `src/guardrails.py` checks every proposal in plain code (no LLM) after the review round and returns a **GuardrailResult** (`schemas/guardrail_result.schema.json`, sample `data/sample_guardrail_result.json`). It is stored in `decision_log.guardrail_json` and exported to `data/guardrails/<run>.jsonl`. That file is the H3 dataset.
 

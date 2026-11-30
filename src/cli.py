@@ -7,7 +7,7 @@ from src.database import Database
 
 INGEST = ["init-db", "backfill", "update", "coverage"]
 LLM = ["run-day", "run-window", "run-range", "label-sample", "label-eval", "estimate-calls", "cache-stats",
-       "decide", "audit-decisions", "evaluate-runs", "backtest", "baseline"]
+       "decide", "audit-decisions", "evaluate-runs", "backtest", "baseline", "review-sample", "review-score"]
 
 def main():
     p=argparse.ArgumentParser()
@@ -41,6 +41,11 @@ def main():
     p.add_argument("--block",type=int,default=None,help="backtest --ci: block length in sessions (default: config)")
     p.add_argument("--baseline",action="append",default=None,choices=["spy","momentum","sentiment"],
                    help="baseline: which baselines to generate (repeatable; default: all three)")
+    p.add_argument("--per-pair",type=int,default=12,
+                   help="review-sample: trading days sampled from each news/no-news run pair")
+    p.add_argument("--sheet",action="append",default=None,
+                   help="review-score: a filled review sheet (repeatable; one file per reviewer and sheet)")
+    p.add_argument("--key",default=None,help="review-score: the key_DO_NOT_OPEN.csv written by review-sample")
     p.add_argument("--bars-only",action="store_true",help="backfill/update: fetch bars only (e.g. to add SPY), skip news")
     p.add_argument("--live",action="store_true",help="also require ingested_at <= window end")
     p.add_argument("--relevance-rate",type=float,default=0.5)
@@ -96,6 +101,8 @@ def run_llm(a, db):
         return run_backtest(a, db)
     if a.command=="baseline":
         return run_baseline(a, db)
+    if a.command in ("review-sample","review-score"):
+        return run_review(a, db)
     from src.llm_client import ResponseCache, build_llm_client
     s=load_llm_settings()
     if a.command=="cache-stats":
@@ -173,6 +180,18 @@ def run_baseline(a, db):
         trades=sum(1 for p in props if not p["hold"])
         print(f"{props[0]['run']}: {len(props)} proposals ({trades} rebalances) -> {path}")
     print("Score them with: python -m src.cli backtest --run <agent run> --run <baseline run> ... --ci")
+
+def run_review(a, db):
+    from src.review_rubric import format_summary, sample_for_review, summarize_reviews, write_review_files
+    if a.command=="review-score":
+        if not (a.sheet and a.key): raise SystemExit("review-score needs --sheet (repeatable) and --key")
+        print(format_summary(summarize_reviews(a.sheet,a.key))); return
+    sheets=sample_for_review(a.decisions_dir,a.run,days_per_pair=a.per_pair,db=db)
+    out=Path(a.out or "data/reviews/round1")
+    try: paths=write_review_files(sheets,out)
+    except FileExistsError as e: raise SystemExit(str(e))
+    print(f"Wrote {len(sheets['reasoning'])} decisions to {paths['reasoning']} and {paths['evidence']}; "
+          f"key in {paths['key']} (reviewers must not open it). Rubric: docs/review_rubric.md")
 
 def decision_config(a):
     from dataclasses import replace
