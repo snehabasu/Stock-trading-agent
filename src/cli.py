@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 from config import BENCHMARK_TICKERS, TICKERS, DATE_SPLITS, load_settings, load_llm_settings
 from src.database import Database
 
-INGEST = ["init-db", "backfill", "update", "coverage"]
+INGEST = ["init-db", "backfill", "update", "coverage", "fetch-caps"]
 LLM = ["run-day", "run-window", "run-range", "label-sample", "label-eval", "estimate-calls", "cache-stats",
        "decide", "audit-decisions", "evaluate-runs", "backtest", "baseline", "review-sample", "review-score", "dashboard"]
 
@@ -43,14 +43,17 @@ def main():
                    help="backtest: bootstrap CIs per run, news minus no-news, and every agent run minus every baseline run")
     p.add_argument("--samples-ci",type=int,default=None,help="backtest --ci: bootstrap resamples (default: config)")
     p.add_argument("--block",type=int,default=None,help="backtest --ci: block length in sessions (default: config)")
-    p.add_argument("--baseline",action="append",default=None,choices=["spy","momentum","sentiment"],
-                   help="baseline: which baselines to generate (repeatable; default: all three)")
+    p.add_argument("--baseline",action="append",default=None,choices=["spy","momentum","sentiment","mcap"],
+                   help="baseline: which baselines to generate (repeatable; default: all four)")
     p.add_argument("--per-pair",type=int,default=12,
                    help="review-sample: trading days sampled from each news/no-news run pair")
     p.add_argument("--sheet",action="append",default=None,
                    help="review-score: a filled review sheet (repeatable; one file per reviewer and sheet)")
     p.add_argument("--key",default=None,help="review-score: the key_DO_NOT_OPEN.csv written by review-sample")
     p.add_argument("--bars-only",action="store_true",help="backfill/update: fetch bars only (e.g. to add SPY), skip news")
+    p.add_argument("--write-manifest",nargs="?",const="data_manifest.md",default=None,
+                   help="coverage: also write the measured table into data_manifest.md (or the given file)")
+    p.add_argument("--if-missing",action="store_true",help="fetch-caps: do nothing if data/reference/shares_outstanding.csv exists")
     p.add_argument("--live",action="store_true",help="also require ingested_at <= window end")
     p.add_argument("--relevance-rate",type=float,default=0.5)
     p.add_argument("--articles-per-day",type=float,default=None)
@@ -66,9 +69,13 @@ def run_ingest(a, db):
     from src.alpaca_client import AlpacaClient
     from src.news_collector import collect_news
     from src.price_collector import collect_bars
-    from src.coverage_report import print_coverage_report
+    from src.coverage_report import print_coverage_report, write_manifest_section
+    if a.command=="coverage":  # reads the local database only; no API keys needed
+        print_coverage_report(db)
+        if a.write_manifest: print(f"Coverage table written to {write_manifest_section(db,a.write_manifest)}")
+        return
+    if a.command=="fetch-caps": return run_fetch_caps(a)
     s=load_settings()
-    if a.command=="coverage": print_coverage_report(db); return
     client=AlpacaClient(s["api_key"],s["api_secret"],s["data_url"])
     start=a.start or DATE_SPLITS["development"]["start"]
     end=date.today().isoformat() if a.command=="update" else (a.end or DATE_SPLITS["test"]["end"])
@@ -84,6 +91,30 @@ def run_ingest(a, db):
             print(f"{kind}: seen={seen}, inserted={inserted}")
         except Exception as e:
             db.log_run(kind,started,datetime.now(timezone.utc).isoformat(),0,0,"failed",str(e)); raise
+
+def run_fetch_caps(a):
+    import os
+    from src.alpaca_client import AlpacaClient
+    from src.market_caps import (SHARE_COLS, SHARES_CSV, SPLIT_COLS, SPLITS_CSV, SecClient, fetch_shares, fetch_splits,
+                                 write_csv)
+    if a.if_missing and SHARES_CSV.exists():
+        print(f"{SHARES_CSV} exists; not refetching (drop --if-missing to refresh)"); return
+    rows,warnings=fetch_shares(SecClient(os.getenv("SEC_USER_AGENT","")))
+    write_csv(rows,SHARES_CSV,SHARE_COLS)
+    s=load_settings()
+    splits=fetch_splits(AlpacaClient(s["api_key"],s["api_secret"],s["data_url"]),start=a.start or "2024-01-01")
+    write_csv(splits,SPLITS_CSV,SPLIT_COLS)
+    for w in warnings: print(f"warning: {w}")
+    print(f"{len(rows)} share counts -> {SHARES_CSV}; {len(splits)} splits -> {SPLITS_CSV}")
+    for sp in splits: print(f"  split {sp['ticker']} ex {sp['ex_date']} ratio {sp['ratio']:g}")
+    from src.market_caps import caps_at, load_shares, load_splits
+    db=Database(Path(os.getenv("DATABASE_PATH","data/market_data.sqlite")))
+    as_of=f"{date.today().isoformat()}T00:00:00Z"
+    caps=caps_at(db,TICKERS,as_of,load_shares(),load_splits())
+    print(f"Sanity check, implied caps at the last bar before {as_of[:10]} (compare with a quote site):")
+    for t,c in sorted(caps.items(),key=lambda kv:-(kv[1] or {}).get("cap",0)):
+        print(f"  {t:6} " + (f"${c['cap']/1e9:>8,.0f}B  shares {c['shares']/1e6:,.0f}M x close {c['close']:.2f}"
+                            f"  ({c['concept'].split(':')[1]}, filed {c['filed']})" if c else "no cap (no shares or no bars)"))
 
 def run_llm(a, db):
     if a.command=="estimate-calls":

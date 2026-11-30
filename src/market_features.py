@@ -94,6 +94,18 @@ class PortfolioState:
     def cash(self) -> float:
         return 1.0 - sum(self.weights.values())
 
+    def to_record(self, as_of: Optional[str] = None, run: Optional[str] = None, drawdown: Optional[dict] = None,
+                  initial_deployment: Optional[bool] = None) -> dict:
+        """JSON form (schemas/portfolio_state.schema.json); without arguments it is exactly what
+        decision_log.portfolio_before_json stores plus cash."""
+        out = {"weights": {t: w for t, w in sorted(self.weights.items())}, "nav": self.nav,
+               "cash": round(max(0.0, self.cash), 10)}
+        if as_of: out["as_of"] = as_of
+        if run: out["run"] = run
+        if initial_deployment is not None: out["initial_deployment"] = initial_deployment
+        if drawdown: out["drawdown"] = {k: drawdown[k] for k in ("nav", "peak_nav", "drawdown", "limit", "halted") if k in drawdown}
+        return out
+
 
 def advance(db, prev_before: PortfolioState, prev_target: Dict[str, float], prev_as_of: str,
             exec_day: str, as_of: str, cost_bps: float = TRANSACTION_COST_BPS) -> PortfolioState:

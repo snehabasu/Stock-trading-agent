@@ -150,3 +150,21 @@ SENTIMENT_REBALANCE_EVERY = 1        # news arrives daily
 BOOTSTRAP_SAMPLES = 10000
 BOOTSTRAP_BLOCK = 5                  # circular moving-block length in sessions (a trading week)
 BOOTSTRAP_SEED = RANDOM_SEED
+MCAP_REBALANCE_EVERY = 21            # sessions between market-cap rebalances (monthly); caps drift in between
+
+# --- Market caps (market-cap weighted baseline, src/market_caps.py) ---------------
+# SEC Central Index Keys of the frozen 15 (cross-checked against SEC's ticker map by fetch-caps).
+SEC_CIKS = {
+    "AMGN": 318154, "AVGO": 1730168, "BRK-B": 1067983, "CAT": 18230, "COST": 909832,
+    "JNJ": 200406, "LLY": 59478, "MA": 1141391, "META": 1326801, "MSFT": 789019,
+    "NVDA": 1045810, "ORCL": 1341439, "PEP": 77476, "QCOM": 804328, "WFC": 72971,
+}
+assert sorted(SEC_CIKS) == sorted(TICKERS)
+# Share-count concepts in preference order, with a multiplier into the share class whose price we hold.
+MCAP_DEFAULT_CONCEPTS = ["dei:EntityCommonStockSharesOutstanding", "us-gaap:CommonStockSharesOutstanding"]
+MCAP_SHARE_CONCEPTS = {
+    # Class A + B together (B converts 1:1); the cover page lists each class separately.
+    "META": [("us-gaap:WeightedAverageNumberOfSharesOutstandingBasic", 1.0)],
+    # reported in Class A equivalents; 1 A = 1500 B, and the price in the database is BRK.B's.
+    "BRK-B": [("us-gaap:WeightedAverageNumberOfSharesOutstandingBasic", 1500.0)],
+}
