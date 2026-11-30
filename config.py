@@ -15,6 +15,9 @@ DATE_SPLITS = {
     "validation": {"start": "2026-08-01", "end": "2026-09-30"},
     "test": {"start": "2026-10-01", "end": "2026-11-20"},
 }
+# Market benchmark(s): daily bars only (no news, never in the decision universe). Needed by the
+# buy-and-hold SPY baseline (src/baselines.py); `backfill --bars-only` fetches them without news.
+BENCHMARK_TICKERS = ["SPY"]
 TIMEFRAME = "1Day"
 PRICE_ADJUSTMENT = "all"
 DEFAULT_STOCK_FEED = "iex"
@@ -107,3 +110,15 @@ def load_settings():
         "database_path": Path(os.getenv("DATABASE_PATH", "data/market_data.sqlite")),
         "stock_feed": os.getenv("ALPACA_STOCK_FEED", DEFAULT_STOCK_FEED),
     }
+
+# --- Baselines and confidence intervals (Task 5) ---------------------------------
+# Momentum and sentiment baselines follow the decision agent's mandate: start from equal weight
+# (1 - min_cash)/N, tilt on the signal, cap at max_position (risk profile), long-only.
+BASELINE_TILT = 1.0                  # 1.0: strongest name gets 2x equal weight, weakest 0 (before caps)
+MOMENTUM_LOOKBACK_BARS = 20          # trailing close-to-close return, bars before as_of only
+MOMENTUM_REBALANCE_EVERY = 5         # sessions between momentum rebalances (weekly)
+SENTIMENT_LOOKBACK_DAYS = DECISION_EVENT_LOOKBACK_DAYS  # same news window the agent sees
+SENTIMENT_REBALANCE_EVERY = 1        # news arrives daily
+BOOTSTRAP_SAMPLES = 10000
+BOOTSTRAP_BLOCK = 5                  # circular moving-block length in sessions (a trading week)
+BOOTSTRAP_SEED = RANDOM_SEED
