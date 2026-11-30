@@ -136,6 +136,14 @@ python -m src.cli evaluate-runs --start 2026-08-01 --end 2026-09-30 \
     --run tech-news-named-moderate-decide-v2 --run tech-news-named-moderate-decide-v2-gemini-3.8-flash \
     --run non_tech-news-named-moderate-decide-v2 --run non_tech-news-named-moderate-decide-v2-gemini-3.8-flash
   ```
+- **Robustness tests on the news** (`--perturb`, `src/perturb.py`): `shuffle` moves every event to a different company (seeded derangement of the tradable tickers, new each day; headline names rewritten to match) and permutes the events' ages; `contradict` flips positive/negative directions (headlines unchanged, so it tests reliance on the extracted label); `duplicate` shows every event twice. Remove = `--no-news`, mask = `--mask`. Each mode only rearranges events already available at `as_of`, so point-in-time holds; it is seeded from `as_of`, so reruns replay from cache. The mode is appended to the run name (`...-decide-v4-shuffle`); clean run names, prompts and cached rows are unchanged. `evaluate-runs` and `backtest` pair each perturbed run with its clean news run (perturbed minus clean) as well as with no-news.
+  ```bash
+  for u in tech non_tech; do for p in shuffle contradict duplicate; do
+    python -m src.cli decide --start 2026-08-01 --end 2026-09-30 --universe $u --perturb $p
+    python -m src.cli audit-decisions --start 2026-08-01 --end 2026-09-30 --universe $u --perturb $p
+  done; done
+  ```
+- **Citation accuracy and failure/fallback rates** (`evaluate-runs`, second table): `cite ok` = citations shown to the agent and published before decision time (100% unless something is broken); `on-tgt` = citations on trade days where the model moved a ticker the cited event was about; `dir-agr` = of those moves, the share that went the event's way (buy on positive, sell on negative, as shown to the agent); `fallback` = decisions the guardrails had to change; `review` = drafts that needed the what-if review round; `missing` = trading days with no decision. A move is a weight change of at least half a point in the model's own answer (before guardrail trims).
 - **Tuning on validation only:** `decide` refuses any range overlapping the test split unless `--allow-test` is passed.
 - **Audit** checks every trading day has a schema-valid Proposal within limits, and every cited article was shown to the agent and was published (and any known update made) before the decision time.
 - The paper tracker in `src/market_features.py` (overnight drift, fills at the open, 5 bps cost) only feeds the agent's portfolio and memory; Punit's backtester is the authoritative P&L.

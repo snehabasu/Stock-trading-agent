@@ -11,7 +11,8 @@ Loop: draft proposal -> what-if tool on the draft -> review round -> determinist
 of hard limits -> Proposal JSON + decision_log row.
 
 Config flags: use_news=False is the "same LLM without news" baseline / remove-news test;
-mask=True anonymizes companies (H2). Test-split dates are refused unless allow_test=True, so
+mask=True anonymizes companies (H2); news_perturb="shuffle"|"contradict"|"duplicate" corrupts
+the news on purpose (robustness tests, src/perturb.py). Test-split dates are refused unless allow_test=True, so
 prompts can only be tuned on validation data.
 """
 from __future__ import annotations
@@ -32,6 +33,7 @@ from src.llm_client import LLMClient, LLMRequest, LLMValidationError, QuotaExhau
 from src.market_features import (PortfolioState, advance, bar_on_or_after, features, load_bars,
                                  trading_days)
 from src.masking import Masker
+from src.perturb import PERTURBATIONS, perturb_events
 from src.time_utils import now_utc
 from src.guardrails import DRIFT_BAND, apply_guardrails, check, drawdown_state, floor6, sector_limits
 from src.guardrails import out_of_band as _out_of_band
@@ -76,6 +78,13 @@ class DecisionConfig:
     memory_size: int = DECISION_MEMORY_SIZE
     price_lookback: int = DECISION_PRICE_LOOKBACK_BARS
     guardrails: Optional[str] = None  # None = g1 for decide-v1..v3 (exact replay), g2 (every rule) after
+    news_perturb: str = "none"  # robustness test: none | shuffle | contradict | duplicate (src/perturb.py)
+
+    def __post_init__(self):
+        if self.news_perturb != "none" and self.news_perturb not in PERTURBATIONS:
+            raise ValueError(f"news_perturb must be 'none' or one of {PERTURBATIONS}, not {self.news_perturb!r}")
+        if self.news_perturb != "none" and not self.use_news:
+            raise ValueError("a news perturbation needs use_news=True (the no-news run is the remove test)")
 
     @property
     def guardrail_version(self) -> str:
@@ -85,6 +94,8 @@ class DecisionConfig:
     def run_name(self) -> str:
         parts = [self.universe, "news" if self.use_news else "nonews",
                  "masked" if self.mask else "named", self.profile, self.prompt_version]
+        if self.news_perturb != "none":
+            parts.append(self.news_perturb)  # clean runs keep their names (and cached rows)
         if self.guardrails and self.guardrails != DecisionConfig(prompt_version=self.prompt_version).guardrail_version:
             parts.append(self.guardrails)  # non-default guardrails get their own run
         # The default model keeps the original names so existing runs still match; any other
@@ -266,6 +277,17 @@ class DecisionAgent:
                  self.cfg.max_events]).fetchall()
         return [dict(r) for r in rows]
 
+    def shown_events(self, as_of: str, tradable: List[str]) -> List[dict]:
+        """The events the agent is shown (true tickers, before masking), after any robustness
+        perturbation. Only events already available at as_of go in, so the point-in-time
+        guarantee holds for every mode."""
+        return perturb_events(self.events(as_of), self.cfg.news_perturb, tradable, as_of)
+
+    def tradable(self, as_of: str) -> List[str]:
+        """Universe tickers with price features at as_of (the ones shown in context["market"])."""
+        bars = load_bars(self.db, self.cfg.tickers, as_of, self.cfg.price_lookback)
+        return [t for t in self.cfg.tickers if features(bars[t]) is not None]
+
     def previous(self, as_of: str) -> Optional[dict]:
         with self.db.connect() as conn:
             r = conn.execute("""SELECT * FROM decision_log WHERE run_name=? AND as_of<? ORDER BY as_of DESC
@@ -316,7 +338,7 @@ class DecisionAgent:
             if f is not None:
                 market.append({"ticker": m.ticker(t), **{k: round(v, 4) for k, v in f.items()}})
         visible = [x["ticker"] for x in market]
-        events = self.events(as_of) if self.cfg.use_news else []
+        events = self.shown_events(as_of, [m.unticker(v) for v in visible]) if self.cfg.use_news else []
         now = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
         news = [{"article_id": e["article_id"], "ticker": m.ticker(e["ticker"]), "headline": m.text(e["headline"]),
                  "event_type": e["event_type"], "direction": e["direction"], "horizon": e["horizon"],

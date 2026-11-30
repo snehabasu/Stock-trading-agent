@@ -17,7 +17,7 @@ from datetime import date, timedelta
 from typing import Dict, List, Optional, Sequence
 
 from config import TRANSACTION_COST_BPS, UNIVERSE_GROUPS
-from src.market_features import PortfolioState, advance, bar_on_or_after, load_bars
+from src.market_features import PortfolioState, advance, bar_on_or_after, load_bars, trading_days
 from src.what_if import turnover
 
 ANN = 252
@@ -80,6 +80,70 @@ def nav_series(db, run: str, start: str = None, end: str = None) -> dict:
             "turnover": turnovers, "holds": holds, "decisions": len(rows), "citations": cites}
 
 
+MOVE = 0.005  # weight change (half a point) that counts as acting on a ticker; smaller is drift
+
+
+def reliability(db, run: str, start: str = None, end: str = None) -> dict:
+    """Citation accuracy and failure/fallback rates, from decision_log (no LLM calls).
+
+    citations_valid: share of citations that were shown to the agent and existed (published, and
+      any known update made) before the decision time; the validator enforces this, so anything
+      under 100% is a bug.
+    cite_on_target: share of citations (trade days) where the model changed the weight of a ticker
+      the cited event was about, as shown to the agent (model's own weights, before guardrails).
+    cite_direction_agree: of the cited positive/negative events on a ticker that was traded, the
+      share where the trade went the event's way (bought on positive, sold on negative), using the
+      direction the agent was shown (flipped in a contradict run).
+    fallback_rate: decisions the deterministic guardrails had to change (limit trims, overridden
+      holds); review_rate: decisions whose draft needed the what-if review round;
+      missing_rate: trading days in the range with no decision (a failed day)."""
+    from src.decision_agent import DecisionAgent, DecisionConfig
+    rows = _rows(db, run, start, end)
+    if not rows:
+        raise ValueError(f"no decisions for run {run}")
+    cfg = json.loads(rows[0]["config_json"])
+    known = {k: v for k, v in cfg.items() if k in DecisionConfig.__dataclass_fields__}
+    agent = DecisionAgent(db, None, DecisionConfig(**known))
+    days = trading_days(db, start or rows[0]["as_of"][:10], end or rows[-1]["as_of"][:10])
+    n_cites = valid = on_target = target_n = agree = agree_n = fallback = review = 0
+    with db.connect() as conn:
+        for r in rows:
+            p = json.loads(r["proposal_json"])
+            fallback += bool(json.loads(r["adjustments_json"] or "[]"))
+            review += len(json.loads(r["prompt_hashes_json"] or "[]")) > 1
+            cited = p["cited_article_ids"]
+            if not cited:
+                continue
+            shown_ids = set(json.loads(r["context_article_ids_json"]))
+            for aid in cited:
+                n_cites += 1
+                a = conn.execute("SELECT published_at, updated_at FROM news_articles WHERE id=?", (aid,)).fetchone()
+                valid += bool(aid in shown_ids and a and a["published_at"] < r["as_of"]
+                              and (a["updated_at"] is None or a["updated_at"] <= r["as_of"]))
+            if p["hold"]:
+                continue
+            before = json.loads(r["portfolio_before_json"])["weights"]
+            final = json.loads(r["final_llm_json"])  # what the model chose, before any guardrail trim
+            target = {agent.masker.unticker(w["ticker"]): float(w["weight"]) for w in final["weights"]}
+            delta = {t: target.get(t, 0.0) - before.get(t, 0.0) for t in set(before) | set(target)}
+            shown = agent.shown_events(r["as_of"], agent.tradable(r["as_of"]))
+            for aid in cited:
+                evs = [e for e in shown if e["article_id"] == aid]
+                target_n += 1
+                on_target += any(abs(delta.get(e["ticker"], 0.0)) > MOVE for e in evs)
+                for e in {(e["ticker"], e["direction"]) for e in evs}:
+                    d = delta.get(e[0], 0.0)
+                    if e[1] in ("positive", "negative") and abs(d) > MOVE:
+                        agree_n += 1
+                        agree += (d > 0) == (e[1] == "positive")
+    ratio = lambda a, b: a / b if b else None
+    return {"citations": n_cites, "citations_valid": ratio(valid, n_cites),
+            "cite_on_target": ratio(on_target, target_n), "cite_direction_agree": ratio(agree, agree_n),
+            "cite_direction_n": agree_n, "fallback_rate": ratio(fallback, len(rows)),
+            "review_rate": ratio(review, len(rows)),
+            "missing_rate": ratio(len(set(days) - {r["as_of"][:10] for r in rows}), len(days))}
+
+
 def _rets(x: Sequence[float]) -> List[float]:
     return [x[i] / x[i - 1] - 1 for i in range(1, len(x))]
 
@@ -135,13 +199,21 @@ def paired(a: dict, b: dict) -> dict:
 
 
 def evaluate(db, runs: Sequence[str], start: str = None, end: str = None) -> dict:
-    ms = [metrics(nav_series(db, r, start, end)) for r in runs]
-    def key(m, news):
+    ms = [{**metrics(nav_series(db, r, start, end)), **reliability(db, r, start, end)} for r in runs]
+    def key(m, news, perturb="none"):
         c = m["config"]
-        return (c["universe"], c["mask"], c["profile"], c["prompt_version"], c["model"], news)
-    by_key = {key(m, m["news"]): m for m in ms}
-    pairs = [paired(m, by_key[key(m, False)]) for m in ms if m["news"] and key(m, False) in by_key]
-    return {"runs": ms, "news_vs_nonews": pairs}
+        return (c["universe"], c["mask"], c["profile"], c["prompt_version"], c["model"],
+                c.get("guardrails"), news, perturb)
+    by_key = {key(m, m["news"], m["config"].get("news_perturb", "none")): m for m in ms}
+    pairs, robust = [], []
+    for m in ms:
+        if not m["news"]:
+            continue
+        if key(m, False) in by_key:
+            pairs.append(paired(m, by_key[key(m, False)]))
+        if m["config"].get("news_perturb", "none") != "none" and key(m, True) in by_key:
+            robust.append(paired(m, by_key[key(m, True)]))
+    return {"runs": ms, "news_vs_nonews": pairs, "perturbed_vs_clean": robust}
 
 
 def format_evaluation(r: dict) -> str:
@@ -156,9 +228,22 @@ def format_evaluation(r: dict) -> str:
     lines = [f"{'run':<{w}}  " + "  ".join(f"{h:>8}" for _, h, _ in cols)]
     for m in r["runs"]:
         lines.append(f"{m['run']:<{w}}  " + "  ".join(f"{f.format(m[k]):>8}" for k, _, f in cols))
+    rel = [("citations_valid", "cite ok", "{:.0%}"), ("cite_on_target", "on-tgt", "{:.0%}"),
+           ("cite_direction_agree", "dir-agr", "{:.0%}"), ("fallback_rate", "fallback", "{:.0%}"),
+           ("review_rate", "review", "{:.0%}"), ("missing_rate", "missing", "{:.0%}")]
+    lines.append("\nCitation accuracy and failure/fallback rates (- = nothing to score):")
+    lines.append(f"{'run':<{w}}  " + "  ".join(f"{h:>8}" for _, h, _ in rel))
+    for m in r["runs"]:
+        lines.append(f"{m['run']:<{w}}  " + "  ".join(
+            f"{('-' if m[k] is None else f.format(m[k])):>8}" for k, _, f in rel))
     if r["news_vs_nonews"]:
         lines.append("\nNews effect (news minus no-news, same universe; t on daily return differences):")
         for p in r["news_vs_nonews"]:
+            lines.append(f"  {p['a']}: {p['diff_total']:+.2%} total over {p['days']} days, "
+                         f"{p['diff_mean_daily'] * 1e4:+.1f} bps/day, t = {p['t_stat']:+.2f}")
+    if r.get("perturbed_vs_clean"):
+        lines.append("\nRobustness (perturbed news minus clean news; a real news edge should make this negative):")
+        for p in r["perturbed_vs_clean"]:
             lines.append(f"  {p['a']}: {p['diff_total']:+.2%} total over {p['days']} days, "
                          f"{p['diff_mean_daily'] * 1e4:+.1f} bps/day, t = {p['t_stat']:+.2f}")
     return "\n".join(lines)
