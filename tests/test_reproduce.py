@@ -44,3 +44,11 @@ def test_dry_run(capsys):
     assert rep.main(["--dry-run", "--from", "backtest"]) == 0
     out = capsys.readouterr().out
     assert "backtest" in out and "decide" not in out.split("# 01")[1].split("\n")[0]
+
+
+def test_mcap_baseline_in_plan():
+    stages = dict(rep.build_stages("validation"))
+    assert any("fetch-caps" in c and "--if-missing" in c for c in stages["backfill"])
+    assert any("coverage" in c and "--write-manifest" in c for c in stages["backfill"])
+    for u in rep.UNIVERSES:
+        assert any(f"{u}-baseline-mcap-moderate" in c for c in stages["backtest"])

@@ -20,7 +20,7 @@ cp .env.example .env
 python -m src.cli init-db
 pytest -q
 python -m src.cli backfill --start 2026-04-29 --end 2026-11-21
-python -m src.cli coverage
+python -m src.cli coverage                  # add --write-manifest to put the measured table in data_manifest.md
 ```
 For daily updates, pass a narrow start date: `python -m src.cli update --start YYYY-MM-DD`.
 
@@ -31,7 +31,7 @@ python -m venv .venv && source .venv/bin/activate   # Windows: .venv\\Scripts\\a
 pip install -r requirements.txt                       # pins google-genai below 3
 python scripts/reproduce.py                           # validation split, every stage
 ```
-Stages, in order: `init-db`, `tests` (pytest), `backfill` (news from 2026-04-29 and bars for the 15 tickers plus SPY, then `coverage`), `events` (`run-range` over the decision window plus the 3-day event lookback), `decide` (the 8 decide-v4 runs: tech/non_tech x news/no-news x named/masked), `audit` (`audit-decisions` for each), `evaluate` (`evaluate-runs` on all 8), `baselines` (SPY, momentum, sentiment per universe), `backtest` (`--reconcile --ci`, one table per universe with its 4 agent runs and the baselines), `label-eval`.
+Stages, in order: `init-db`, `tests` (pytest), `backfill` (news from 2026-04-29 and bars for the 15 tickers plus SPY, then `coverage --write-manifest` and `fetch-caps --if-missing`), `events` (`run-range` over the decision window plus the 3-day event lookback), `decide` (the 8 decide-v4 runs: tech/non_tech x news/no-news x named/masked), `audit` (`audit-decisions` for each), `evaluate` (`evaluate-runs` on all 8), `baselines` (SPY, momentum, sentiment, market cap per universe), `backtest` (`--reconcile --ci`, one table per universe with its 4 agent runs and the baselines), `label-eval`.
 
 - `--dry-run` prints every command without running anything.
 - `--from <stage>` resumes; `--only <stage>` (repeatable) runs single stages; `--skip-tests`; `--keep-going` continues past a failing audit or backtest check.
@@ -97,6 +97,8 @@ events (available_at <= as_of, last 3 days) + price features (bars < as_of) + cu
   -> draft Proposal -> what-if tool (trades, turnover, cost, ex-ante vol, limit breaches)
   -> review round -> deterministic enforcement of hard limits -> Proposal JSON + decision_log row
 ```
+PortfolioState (`schemas/portfolio_state.schema.json`, sample `data/sample_portfolio_state.json`): the paper portfolio just before a decision, `{"weights", "nav", "cash", ...}`; `decision_log.portfolio_before_json` holds `{weights, nav}`.
+
 Proposal (`schemas/proposal.schema.json`):
 `{"as_of", "run", "hold", "weights": {ticker: w}, "cash", "rationale", "cited_article_ids"}`. Long-only; `hold=true` keeps the drifted portfolio (allowed up to 2 points past a limit, trimmed beyond that).
 
@@ -168,14 +170,21 @@ python -m src.cli backtest --run tech-news-named-moderate-decide-v2 --run tech-n
 | SPY buy-and-hold | `spy-baseline-buyhold` | 100% SPY at the first open, then hold (the market) |
 | momentum | `<universe>-baseline-momentum-<profile>` | equal weight tilted by the rank of the trailing 20-session return (bars before `as_of` only), rebalanced every 5 sessions |
 | dictionary sentiment | `<universe>-baseline-sentiment-<profile>` | equal weight tilted by the rank of each ticker's mean headline+summary tone (finance word lists, Loughran-McDonald style) over the same 3-day `get_news` window the agent sees, rebalanced daily |
+| market cap | `<universe>-baseline-mcap-<profile>` | (1 - `min_cash`) split by market cap, capped at `max_position` (excess to the other names pro rata), rebalanced every 21 sessions and left to drift in between: a capped index fund on the universe |
 
-Momentum and sentiment follow the agent's mandate: start at (1 - `min_cash`)/N, weight = base x (1 + `BASELINE_TILT` x rank z) with z in [-1, 1] (no signal = equal weight), capped at `max_position`, long-only. `max_turnover` is not enforced (the table shows traded per day). SPY is bars only: it is never in the news or decision universe (`config.BENCHMARK_TICKERS`). Settings are in `config.py` under "Baselines and confidence intervals".
+**Market caps, point in time** (`src/market_caps.py`): cap = shares outstanding x split factor x last adjusted close before `as_of`. Share counts come from SEC EDGAR XBRL company facts and are used only once their filing was accepted on a day before the decision date (restatements carry their own later date). The cover-page count (`dei:EntityCommonStockSharesOutstanding`, falling back to `us-gaap:CommonStockSharesOutstanding`) is used for most names; META uses the weighted-average basic count (Class A + B), and BRK-B the weighted-average count in Class A equivalents x 1500 (Class B shares). Because the bars are split-adjusted, each share count is multiplied by the ratio of every split after its date (Alpaca corporate actions), which gives exactly the cap from unadjusted prices; dividend adjustment (under 2% over the window) is ignored. The numbers live in `data/reference/shares_outstanding.csv` and `data/reference/splits.csv`, committed so every run uses the same inputs:
+```bash
+# .env: SEC_USER_AGENT="Your Name your@email"  (SEC's fair-access rule for scripts)
+python -m src.cli fetch-caps     # writes both CSVs and prints implied caps today as a sanity check
+```
+
+Momentum, sentiment and market cap follow the agent's mandate: start at (1 - `min_cash`)/N, weight = base x (1 + `BASELINE_TILT` x rank z) with z in [-1, 1] (no signal = equal weight), capped at `max_position`, long-only. `max_turnover` is not enforced (the table shows traded per day). SPY is bars only: it is never in the news or decision universe (`config.BENCHMARK_TICKERS`). Settings are in `config.py` under "Baselines and confidence intervals".
 
 ```bash
 python -m src.cli backfill --bars-only --start 2026-04-29 --end 2026-11-21   # adds SPY bars once, no news re-pull
-python -m src.cli baseline --start 2026-08-01 --end 2026-09-30 --universe tech  # writes all three (or --baseline momentum ...)
+python -m src.cli baseline --start 2026-08-01 --end 2026-09-30 --universe tech  # writes all four (or --baseline momentum ...)
 python -m src.cli backtest --ci --run tech-news-named-moderate-decide-v3 --run tech-nonews-named-moderate-decide-v3 \
-  --run spy-baseline-buyhold --run tech-baseline-momentum-moderate --run tech-baseline-sentiment-moderate
+  --run spy-baseline-buyhold --run tech-baseline-momentum-moderate --run tech-baseline-sentiment-moderate --run tech-baseline-mcap-moderate
 ```
 `--ci` (`src/bootstrap.py`) adds 95% intervals from a circular moving-block bootstrap (blocks of 5 sessions, 10,000 seeded resamples; `--block`, `--samples-ci` override): per run, total return and Sharpe, and excess over the run's equal-weight benchmark; then the news effect (news minus no-news) and every agent run minus every baseline run, as paired differences in compounded total return and in mean daily return with two-sided bootstrap p-values. Paired comparisons resample both runs on the same days, so the shared market move cancels. Blocks keep the autocorrelation that holds and slow rebalancing create; i.i.d. resampling would make the intervals too narrow. With ~40 validation days expect wide intervals: report them, do not read significance into point estimates.
 

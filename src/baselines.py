@@ -7,12 +7,15 @@ the agent (same execution at the open, same 5 bps cost, same checks, same CSV).
   sentiment  equal weight, tilted by a dictionary (word-list) tone score of the same news window
              the agent sees (last 3 days via get_news), rebalanced daily. "Does the LLM read news
              better than counting positive and negative words?"
+  mcap       market-cap weighted in the universe (a capped index fund), rebalanced every 21
+             sessions and left to drift with prices in between. "Does the LLM beat the index?"
 
 Point in time: momentum uses only bars stamped before as_of (market_features.load_bars); sentiment
 uses only get_news(db, ticker, as_of), which excludes articles published at or after as_of and
-known later edits. No LLM is called.
+known later edits. mcap uses share counts from SEC filings accepted before as_of's date and the
+last close before as_of (src/market_caps.py). No LLM is called.
 
-Mandate (momentum, sentiment): the same as decide-v2/v3. Start from equal weight (1 - min_cash)/N,
+Mandate (momentum, sentiment, mcap): the same as decide-v2/v3. Start from equal weight (1 - min_cash)/N,
 tilt by the cross-sectional rank of the signal (z in [-1, 1]; ties share a rank, so no signal means
 equal weight), weight_i = base * (1 + BASELINE_TILT * z_i), cap at max_position and hand the excess
 to uncapped names pro rata (cash if all are capped). Long-only. max_turnover is not enforced; the
@@ -29,12 +32,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-from config import (BASELINE_TILT, BENCHMARK_TICKERS, MOMENTUM_LOOKBACK_BARS, MOMENTUM_REBALANCE_EVERY,
-                    RISK_PROFILES, SENTIMENT_LOOKBACK_DAYS, SENTIMENT_REBALANCE_EVERY, UNIVERSE_GROUPS)
+from config import (BASELINE_TILT, BENCHMARK_TICKERS, MCAP_REBALANCE_EVERY, MOMENTUM_LOOKBACK_BARS,
+                    MOMENTUM_REBALANCE_EVERY, RISK_PROFILES, SENTIMENT_LOOKBACK_DAYS, SENTIMENT_REBALANCE_EVERY, UNIVERSE_GROUPS)
 from src.market_features import load_bars, trading_days
 from src.point_in_time import get_news
 
-BASELINES = ("spy", "momentum", "sentiment")
+BASELINES = ("spy", "momentum", "sentiment", "mcap")
 
 # Compact finance tone lists in the spirit of Loughran-McDonald (2011): words with a clear sign in
 # financial news. Stems are matched as word prefixes ("upgrad" hits upgrade/upgraded/upgrades).
@@ -102,9 +105,16 @@ def tilt_weights(z: Dict[str, float], invest: float, cap: float, tilt: float = B
     """Equal weight invest/N tilted by z, floored at 0, capped at `cap` (excess redistributed)."""
     names = sorted(z)
     base = invest / len(names)
-    w = {t: max(0.0, base * (1 + tilt * z[t])) for t in names}
-    total = sum(w.values())
-    w = {t: v * invest / total for t, v in w.items()} if total else {t: base for t in names}
+    return cap_weights({t: max(0.0, base * (1 + tilt * z[t])) for t in names}, invest, cap)
+
+
+def cap_weights(raw: Dict[str, float], invest: float, cap: float) -> Dict[str, float]:
+    """Scale non-negative raw weights to sum to `invest`, cap each at `cap` and hand the excess to
+    uncapped names pro rata (cash if all are capped). All-zero raw weights mean equal weight."""
+    names = sorted(raw)
+    base = invest / len(names)
+    total = sum(raw.values())
+    w = {t: v * invest / total for t, v in raw.items()} if total else {t: base for t in names}
     capped = set()
     for _ in range(len(names)):
         over = {t: v - cap for t, v in w.items() if v > cap + 1e-12}
@@ -174,8 +184,18 @@ def _proposal(run, as_of, weights, hold, rationale):
             "cash": round(max(0.0, 1 - sum(weights.values())), 10), "rationale": rationale, "cited_article_ids": []}
 
 
+def mcap_weights(db, universe: Sequence[str], as_of: str, invest: float, cap: float, shares=None, splits=None):
+    """(weights, caps) for the capped market-cap portfolio; names without a known cap get no weight."""
+    from src.market_caps import caps_at
+    caps = caps_at(db, universe, as_of, shares, splits)
+    known = {t: c["cap"] for t, c in caps.items() if c}
+    if not known:
+        raise ValueError(f"no market caps known at {as_of}: no share counts filed before then, or no bars")
+    return cap_weights(known, invest, cap), caps
+
+
 def generate(db, name: str, start: str, end: str, universe: str = "all", profile: str = "moderate",
-             spy_weight: float = 1.0) -> List[dict]:
+             spy_weight: float = 1.0, shares=None, splits=None) -> List[dict]:
     """One Proposal per session in [start, end] (as_of = session date 00:00Z, like the agent)."""
     if name not in BASELINES:
         raise ValueError(f"baseline must be one of {BASELINES}")
@@ -189,8 +209,12 @@ def generate(db, name: str, start: str, end: str, universe: str = "all", profile
         have = load_bars(db, tickers, f"{days[-1]}T23:59:59Z", 1)[tickers[0]]
         if not have:
             raise ValueError(f"no {tickers[0]} bars in the database; run `python -m src.cli backfill --bars-only`")
+    if name == "mcap" and shares is None:
+        from src.market_caps import load_shares, load_splits
+        shares = load_shares()
+        splits = load_splits() if splits is None else splits
     every = {"spy": len(days) + 1, "momentum": MOMENTUM_REBALANCE_EVERY,
-             "sentiment": SENTIMENT_REBALANCE_EVERY}[name]
+             "sentiment": SENTIMENT_REBALANCE_EVERY, "mcap": MCAP_REBALANCE_EVERY}[name]
     out, current = [], {}
     for i, d in enumerate(days):
         as_of = f"{d}T00:00:00Z"
@@ -206,6 +230,14 @@ def generate(db, name: str, start: str, end: str, universe: str = "all", profile
             known = {t: v for t, v in sc.items() if v is not None}
             why = (f"momentum {MOMENTUM_LOOKBACK_BARS}d rank tilt; top "
                    + ", ".join(sorted(known, key=known.get, reverse=True)[:3]) if known else "momentum: no history, equal weight")
+        elif name == "mcap":
+            current, caps = mcap_weights(db, _tradable(db, tickers, as_of), as_of, 1 - risk["min_cash"],
+                                         risk["max_position"], shares, splits or {})
+            missing = sorted(t for t in tickers if not caps.get(t))
+            top = sorted((t for t in caps if caps[t]), key=lambda t: caps[t]["cap"], reverse=True)[:3]
+            why = (f"market-cap weights capped at {risk['max_position']:.0%}; largest "
+                   + ", ".join(f"{t} ${caps[t]['cap'] / 1e9:,.0f}B" for t in top)
+                   + (f"; no cap known for {', '.join(missing)}" if missing else ""))
         else:
             sc, used = sentiment_scores(db, _tradable(db, tickers, as_of), as_of)
             current = tilt_weights(rank_z(sc), 1 - risk["min_cash"], risk["max_position"])

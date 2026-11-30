@@ -1,0 +1,23 @@
+{
+  "as_of": "2026-08-12T00:00:00Z",
+  "run": "all-news-named-moderate-decide-v4",
+  "nav": 1.031,
+  "weights": {
+    "AVGO": 0.1512,
+    "JNJ": 0.0987,
+    "MSFT": 0.2034,
+    "NVDA": 0.1968,
+    "ORCL": 0.1041,
+    "PEP": 0.0995,
+    "WFC": 0.0502
+  },
+  "cash": 0.0961,
+  "initial_deployment": false,
+  "drawdown": {
+    "nav": 1.031,
+    "peak_nav": 1.04,
+    "drawdown": 0.008654,
+    "limit": 0.12,
+    "halted": false
+  }
+}

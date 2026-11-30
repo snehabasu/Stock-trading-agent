@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PortfolioState",
+  "description": "The agent's paper portfolio just before a decision at as_of (weights as fractions of NAV, marked at the last close before as_of). decision_log.portfolio_before_json stores the required part ({weights, nav}); PortfolioState.to_record() in src/market_features.py adds the rest. The backtester never reads it: its NAV comes from proposals and bars only.",
+  "type": "object",
+  "properties": {
+    "as_of": {"type": "string", "format": "date-time"},
+    "run": {"type": "string"},
+    "nav": {"type": "number", "exclusiveMinimum": 0, "description": "NAV relative to 1.0 at the run's start, after costs"},
+    "weights": {
+      "type": "object",
+      "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1},
+      "description": "ticker -> weight; long-only, names with zero weight omitted"
+    },
+    "cash": {"type": "number", "minimum": 0, "maximum": 1, "description": "1 - sum(weights)"},
+    "initial_deployment": {"type": "boolean", "description": "true while the portfolio is still (almost) all cash"},
+    "drawdown": {
+      "type": "object",
+      "properties": {
+        "nav": {"type": "number"},
+        "peak_nav": {"type": "number"},
+        "drawdown": {"type": "number", "minimum": 0},
+        "limit": {"type": ["number", "null"]},
+        "halted": {"type": "boolean"}
+      },
+      "required": ["drawdown", "halted"]
+    }
+  },
+  "required": ["weights", "nav"],
+  "additionalProperties": false
+}

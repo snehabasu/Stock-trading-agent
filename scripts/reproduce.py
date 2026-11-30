@@ -75,7 +75,7 @@ def agent_runs(universe: str | None = None) -> list[tuple[str, list[str]]]:
 
 def baseline_runs(universe: str) -> list[str]:
     return ["spy-baseline-buyhold", f"{universe}-baseline-momentum-{DECISION_RISK_PROFILE}",
-            f"{universe}-baseline-sentiment-{DECISION_RISK_PROFILE}"]
+            f"{universe}-baseline-sentiment-{DECISION_RISK_PROFILE}", f"{universe}-baseline-mcap-{DECISION_RISK_PROFILE}"]
 
 
 def cli(*args: str) -> list[str]:
@@ -93,8 +93,11 @@ def build_stages(split: str, skip_tests: bool = False) -> list[tuple[str, list[l
     stages.append(("init-db", [cli("init-db")]))
     if not skip_tests:
         stages.append(("tests", [[sys.executable, "-m", "pytest", "-q"]]))
-    # news from NEWS_START plus bars for TICKERS + SPY (BENCHMARK_TICKERS) in one call
-    stages.append(("backfill", [cli("backfill", "--start", NEWS_START, "--end", BACKFILL_END), cli("coverage")]))
+    # news from NEWS_START plus bars for TICKERS + SPY (BENCHMARK_TICKERS) in one call; the measured
+    # coverage goes into data_manifest.md; share counts for the market-cap baseline are fetched only
+    # if data/reference/shares_outstanding.csv is not committed yet
+    stages.append(("backfill", [cli("backfill", "--start", NEWS_START, "--end", BACKFILL_END),
+                                cli("coverage", "--write-manifest"), cli("fetch-caps", "--if-missing")]))
     stages.append(("events", [cli("run-range", "--start", ev_start, "--end", ev_end)]))
     stages.append(("decide", [cli("decide", *rng, *flags, *test) for _, flags in agent_runs()]))
     stages.append(("audit", [cli("audit-decisions", *rng, *flags) for _, flags in agent_runs()]))
@@ -163,6 +166,11 @@ def preflight(split: str) -> None:
                if f"{k}=" not in text or f"{k}=your_" in text]
     if missing:
         raise SystemExit(f".env still has placeholders for: {', '.join(missing)}")
+    sec_ua = next((line.split("=", 1)[1].strip().strip("'\"") for line in text.splitlines()
+                   if line.startswith("SEC_USER_AGENT=")), "")
+    if not (ROOT / "data" / "reference" / "shares_outstanding.csv").exists() and "@" not in sec_ua:
+        raise SystemExit("data/reference/shares_outstanding.csv is missing; set SEC_USER_AGENT='Your Name your@email' "
+                         "in .env so the backfill stage can fetch share counts (market-cap baseline)")
     v = pkg_version("google-genai")
     if v != "not installed" and int(v.split(".")[0]) >= 3:
         raise SystemExit(f"google-genai {v} is installed; this project needs <3 (pip install -r requirements.txt)")
