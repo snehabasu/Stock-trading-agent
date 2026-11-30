@@ -284,8 +284,8 @@ def test_other_decision_model_gets_its_own_run(tmp_path, db):
     fake = FakeGemini()
     base = DecisionConfig()
     alt = DecisionConfig(model="gemini-3.8-flash")
-    assert base.run_name == "all-news-named-moderate-decide-v2"
-    assert alt.run_name == "all-news-named-moderate-decide-v2-gemini-3.8-flash"
+    assert base.run_name == "all-news-named-moderate-decide-v3"
+    assert alt.run_name == "all-news-named-moderate-decide-v3-gemini-3.8-flash"
     run_decisions(db, llm(tmp_path, fake), base, "2026-08-03", "2026-08-05", out_dir=tmp_path / "d")
     run_decisions(db, llm(tmp_path, fake), alt, "2026-08-03", "2026-08-05", out_dir=tmp_path / "d")
     with db.connect() as conn:
