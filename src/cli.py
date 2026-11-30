@@ -7,7 +7,7 @@ from src.database import Database
 
 INGEST = ["init-db", "backfill", "update", "coverage", "fetch-caps"]
 LLM = ["run-day", "run-window", "run-range", "label-sample", "label-eval", "estimate-calls", "cache-stats",
-       "decide", "audit-decisions", "evaluate-runs", "backtest", "baseline", "review-sample", "review-score"]
+       "decide", "audit-decisions", "evaluate-runs", "backtest", "baseline", "review-sample", "review-score", "dashboard"]
 
 def main():
     p=argparse.ArgumentParser()
@@ -37,6 +37,7 @@ def main():
                    help="backtest: no_trade = a hold trades nothing; rebalance = paper-tracker convention")
     p.add_argument("--mark-through",default=None,help="backtest: keep marking the last portfolio to this date")
     p.add_argument("--decisions-dir",default="data/decisions",help="backtest: stored proposals (<run>.jsonl)")
+    p.add_argument("--backtests-dir",default="data/backtests",help="dashboard: backtest NAV CSVs (<run>.csv)")
     p.add_argument("--reconcile",action="store_true",help="backtest: compare NAVs with the paper tracker (needs decision_log)")
     p.add_argument("--ci",action="store_true",
                    help="backtest: bootstrap CIs per run, news minus no-news, and every agent run minus every baseline run")
@@ -137,6 +138,12 @@ def run_llm(a, db):
         return run_baseline(a, db)
     if a.command in ("review-sample","review-score"):
         return run_review(a, db)
+    if a.command=="dashboard":
+        from src.dashboard import build
+        out=build(a.out or "results/dashboard.html",backtests_dir=a.backtests_dir,
+                  guardrails_dir=str(Path(a.decisions_dir).parent/"guardrails"),db=db,runs=a.run,
+                  samples=a.samples_ci,block=a.block)
+        print(f"Dashboard written to {out} (open it in a browser)"); return
     from src.llm_client import ResponseCache, build_llm_client
     s=load_llm_settings()
     if a.command=="cache-stats":
@@ -155,7 +162,12 @@ def run_llm(a, db):
         from src.labeling import evaluate_triage, format_report
         kw={"version":a.triage_version} if a.triage_version else {}
         if a.samples: kw["samples"]=a.samples
-        print(format_report(evaluate_triage(db,llm,a.labels,**kw))); return
+        report=evaluate_triage(db,llm,a.labels,**kw)
+        print(format_report(report))
+        out=Path(a.out or "results/triage_eval.json"); out.parent.mkdir(parents=True,exist_ok=True)
+        from src.dashboard import jsonable
+        out.write_text(json.dumps(jsonable(report),indent=2)+"\n")  # read by `dashboard`
+        print(f"Report saved to {out}"); return
     from src.event_pipeline import run_window, utc_day_window
     if a.command=="run-day":
         if not a.date: raise SystemExit("run-day needs --date YYYY-MM-DD")

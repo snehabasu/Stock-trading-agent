@@ -52,3 +52,9 @@ def test_mcap_baseline_in_plan():
     assert any("coverage" in c and "--write-manifest" in c for c in stages["backfill"])
     for u in rep.UNIVERSES:
         assert any(f"{u}-baseline-mcap-moderate" in c for c in stages["backtest"])
+
+
+def test_dashboard_is_the_optional_last_stage():
+    stages = rep.build_stages("validation")
+    assert stages[-1][0] == "dashboard" and "results/validation/dashboard.html" in stages[-1][1][0]
+    assert "dashboard" not in dict(rep.build_stages("validation", dashboard=False))

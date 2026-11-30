@@ -4,6 +4,7 @@
     python scripts/reproduce.py --dry-run      # print the commands only
     python scripts/reproduce.py --from decide  # resume at a stage (LLM calls are cached, reruns are free)
     python scripts/reproduce.py --only backtest --only label-eval
+    python scripts/reproduce.py --only dashboard   # rebuild results/<split>/dashboard.html only
 
 The test split (2026-10-01..2026-11-20) is never run by default. It runs only with
     python scripts/reproduce.py --split test --confirm-test
@@ -82,7 +83,7 @@ def cli(*args: str) -> list[str]:
     return [sys.executable, "-m", "src.cli", *args]
 
 
-def build_stages(split: str, skip_tests: bool = False) -> list[tuple[str, list[list[str]]]]:
+def build_stages(split: str, skip_tests: bool = False, dashboard: bool = True) -> list[tuple[str, list[list[str]]]]:
     """Ordered (stage, [commands]). Pure function, so tests can check the plan without running it."""
     start, end = split_dates(split)
     ev_start, ev_end = event_window(start, end)
@@ -123,6 +124,13 @@ def build_stages(split: str, skip_tests: bool = False) -> list[tuple[str, list[l
                     pert = run_name(u, "news", mask, suffix=v.get("run_suffix", ""))
                     cmds.append(cli("backtest", *rng, "--ci", "--run", base, "--run", pert))
         stages.append(("robustness", cmds))
+    if dashboard:  # optional, no API calls: one HTML page from the CSVs, guardrail logs and label-eval
+        shown = runs + [b for u in UNIVERSES for b in baseline_runs(u)]
+        shown += [run_name(u, "news", m, suffix=v.get("run_suffix", ""))
+                  for v in ROBUSTNESS_VARIANTS for u in UNIVERSES for m, _ in MASK_MODES]
+        shown = list(dict.fromkeys(shown))  # SPY is in both universes; older runs' CSVs stay out
+        stages.append(("dashboard", [cli("dashboard", "--out", f"results/{split}/dashboard.html",
+                                         *[x for r in shown for x in ("--run", r)])]))
     return stages
 
 
@@ -197,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--from", dest="from_stage", default=None, help="start at this stage (earlier ones skipped)")
     ap.add_argument("--only", action="append", default=None, help="run only these stages (repeatable)")
     ap.add_argument("--skip-tests", action="store_true", help="skip the pytest stage")
+    ap.add_argument("--no-dashboard", action="store_true", help="skip the final dashboard stage")
     ap.add_argument("--keep-going", action="store_true", help="continue after a failing command (audits/backtest checks)")
     ap.add_argument("--dry-run", action="store_true", help="print the commands without running them")
     ap.add_argument("--out", default=None, help="log directory (default results/<split>)")
@@ -205,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.split == "test" and not a.confirm_test:
         raise SystemExit("The test split is on hold and runs once, for the final evaluation. "
                          "Pass --split test --confirm-test only when the team has signed off.")
-    stages = build_stages(a.split, a.skip_tests)
+    stages = build_stages(a.split, a.skip_tests, dashboard=not a.no_dashboard)
     names = [n for n, _ in stages]
     for s in (a.only or []) + ([a.from_stage] if a.from_stage else []):
         if s not in names:

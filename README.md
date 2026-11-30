@@ -31,7 +31,7 @@ python -m venv .venv && source .venv/bin/activate   # Windows: .venv\\Scripts\\a
 pip install -r requirements.txt                       # pins google-genai below 3
 python scripts/reproduce.py                           # validation split, every stage
 ```
-Stages, in order: `init-db`, `tests` (pytest), `backfill` (news from 2026-04-29 and bars for the 15 tickers plus SPY, then `coverage --write-manifest` and `fetch-caps --if-missing`), `events` (`run-range` over the decision window plus the 3-day event lookback), `decide` (the 8 decide-v4 runs: tech/non_tech x news/no-news x named/masked), `audit` (`audit-decisions` for each), `evaluate` (`evaluate-runs` on all 8), `baselines` (SPY, momentum, sentiment, market cap per universe), `backtest` (`--reconcile --ci`, one table per universe with its 4 agent runs and the baselines), `label-eval`.
+Stages, in order: `init-db`, `tests` (pytest), `backfill` (news from 2026-04-29 and bars for the 15 tickers plus SPY, then `coverage --write-manifest` and `fetch-caps --if-missing`), `events` (`run-range` over the decision window plus the 3-day event lookback), `decide` (the 8 decide-v4 runs: tech/non_tech x news/no-news x named/masked), `audit` (`audit-decisions` for each), `evaluate` (`evaluate-runs` on all 8), `baselines` (SPY, momentum, sentiment, market cap per universe), `backtest` (`--reconcile --ci`, one table per universe with its 4 agent runs and the baselines), `label-eval`, and an optional last stage `dashboard` (one HTML page, no API calls; `--no-dashboard` skips it, `--only dashboard` rebuilds it). See [Results dashboard](#results-dashboard).
 
 - `--dry-run` prints every command without running anything.
 - `--from <stage>` resumes; `--only <stage>` (repeatable) runs single stages; `--skip-tests`; `--keep-going` continues past a failing audit or backtest check.
@@ -187,6 +187,26 @@ python -m src.cli backtest --ci --run tech-news-named-moderate-decide-v3 --run t
   --run spy-baseline-buyhold --run tech-baseline-momentum-moderate --run tech-baseline-sentiment-moderate --run tech-baseline-mcap-moderate
 ```
 `--ci` (`src/bootstrap.py`) adds 95% intervals from a circular moving-block bootstrap (blocks of 5 sessions, 10,000 seeded resamples; `--block`, `--samples-ci` override): per run, total return and Sharpe, and excess over the run's equal-weight benchmark; then the news effect (news minus no-news) and every agent run minus every baseline run, as paired differences in compounded total return and in mean daily return with two-sided bootstrap p-values. Paired comparisons resample both runs on the same days, so the shared market move cancels. Blocks keep the autocorrelation that holds and slow rebalancing create; i.i.d. resampling would make the intervals too narrow. With ~40 validation days expect wide intervals: report them, do not read significance into point estimates.
+
+## Results dashboard
+`python -m src.cli dashboard` builds one self-contained HTML page (no server, no extra packages, opens offline) from what the pipeline already wrote:
+```bash
+python -m src.cli dashboard                                   # every CSV in data/backtests -> results/dashboard.html
+python -m src.cli dashboard --out results/validation/dashboard.html \
+  --run tech-news-named-moderate-decide-v4 --run tech-nonews-named-moderate-decide-v4 --run spy-baseline-buyhold
+open results/dashboard.html                                   # macOS
+```
+| section | source |
+|---|---|
+| News effect (news minus no-news, paired 95% CI per pair) | `data/backtests/<run>.csv` |
+| Robustness (shuffle/contradict/duplicate minus clean news) | perturbed runs' CSVs (`<run>-<mode>.csv`) |
+| Every run vs baselines (return, excess vs equal weight and Sharpe with CIs; agent minus each baseline in its universe and SPY) | backtest CSVs |
+| NAV curves and cash levels per universe (hover for daily values) | backtest CSVs (`nav`, `bench`, `invested`) |
+| Guardrail violations per rule (applied / in the draft), statuses, overridden holds, halts | `data/guardrails/<run>.jsonl` |
+| Citation accuracy and fallback rates (as in `evaluate-runs`) | `decision_log` in the market DB |
+| Triage precision/recall vs hand labels | `results/triage_eval.json` (written by `label-eval`), else the newest `results/*/NN-label-eval.log` |
+
+CIs are recomputed from the CSVs with the same code and seed as `backtest --ci`, so they match the backtest log; with 10,000 resamples it takes seconds to a minute depending on the number of runs (`--samples-ci 2000` for a quicker look). `--run` (repeatable) limits the page to those runs; without it every CSV in `--backtests-dir` is shown, including older prompt versions. A section whose input is missing shows a note instead. `reproduce.py` passes the 8 agent runs, the baselines and any registered robustness variants, and writes `results/<split>/dashboard.html`.
 
 ## Human review rubric
 `docs/review_rubric.md` scores the agent's reasoning by hand (1 to 5 anchors), next to the return numbers. `src/review_rubric.py` samples the same trading days from each news run and its no-news twin and writes two shuffled sheets plus a key: `reasoning.csv` (blind: rationale and weights only; coherence, specificity, risk awareness, continuity, overall) and `evidence.csv` (cited and shown articles; faithfulness, citation relevance, coverage of material news, and a count of unsupported company claims that also applies to no-news rows). Humans fill the sheets; `review-score` reports means by condition, the paired news-minus-no-news difference with a sign-flip p-value, and inter-rater agreement (weighted kappa).
