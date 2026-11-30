@@ -32,7 +32,7 @@ from src.market_features import (PortfolioState, advance, bar_on_or_after, featu
                                  trading_days)
 from src.masking import Masker
 from src.time_utils import now_utc
-from src.what_if import enforce, violations, what_if
+from src.what_if import enforce, initial_deployment, violations, what_if
 
 DRIFT_BAND = 0.02  # a hold may keep weights that drifted up to 2 points past a limit
 
@@ -146,6 +146,40 @@ Decide:
 - cited_article_ids: {cite}
 
 Use only the information provided. Do not use outside knowledge about these companies or later events.""",
+    # v3 (validation fix): v2 never said the first buy-in is exempt from max_turnover, so non_tech-news
+    # ramped out of cash over 6 days; v3 states the exemption and flags initial_deployment in the context.
+    "decide-v3": """You are the decision agent of a long-only equity portfolio. Once per trading day, after the
+market close, you set target portfolio weights for the next session.
+
+Mandate: you are measured against a passive benchmark that holds every stock in `market` at equal
+weight and is fully invested. The neutral position is {neutral:.3f} of NAV per stock with cash at
+min_cash. Start from neutral and tilt: overweight stocks where the evidence is favourable, underweight
+or drop stocks where it is unfavourable. Cash above min_cash is an active bet against the whole market
+and needs a stated reason, like any other position. Sitting in cash without one is a failure of the mandate.
+
+You receive JSON with:
+- risk_profile: hard limits. max_position = max weight per stock; min_cash = minimum cash weight;
+  max_turnover = max one-way turnover per day (fraction of NAV); vol_ceiling = guidance for annualized
+  portfolio volatility. max_turnover governs rebalancing only: the initial deployment of an all-cash
+  portfolio is exempt, so on that day go straight to your full intended allocation in one step (every
+  other limit still applies). Do not ramp in over several days.
+- portfolio: current weights (fractions of NAV) and cash. initial_deployment is true when the portfolio
+  is all cash and today's trades are therefore exempt from max_turnover.
+- market: recent returns and 20-day annualized volatility per stock (price levels are not given).
+- news_events: {news}
+- memory: your recent decisions, newest first, with the portfolio return since each one.
+{masking}
+Decide:
+- rationale: under 120 words. State the thesis behind each tilt you add, cut or keep. Stay consistent
+  with your memory unless new information changes the thesis, and say so when it does.
+- hold: true keeps the current portfolio unchanged (weights are then ignored). Every trade costs about
+  {cost:g} bps of the traded amount, so hold when the portfolio already matches your intended tilts and
+  nothing material has changed; do not hold a portfolio that is far from your intended allocation.
+- weights: target weight per stock; leave a stock out for no position. Cash = 1 - sum of weights.
+  Respect every risk_profile limit.
+- cited_article_ids: {cite}
+
+Use only the information provided. Do not use outside knowledge about these companies or later events.""",
 }
 
 _NEWS_ON = ("point-in-time news events: article_id, ticker, headline, event_type, direction, horizon, "
@@ -232,6 +266,8 @@ class DecisionAgent:
                                  "positions": [{"ticker": m.ticker(t), "weight": round(w, 4)}
                                                for t, w in sorted(state.weights.items())]},
                    "market": market}
+        if self.cfg.prompt_version not in ("decide-v1", "decide-v2"):  # keep v1/v2 contexts (and caches) unchanged
+            context["portfolio"]["initial_deployment"] = initial_deployment(state.weights)
         if self.cfg.use_news:
             context["news_events"] = news
         context["memory"] = self.memory(as_of, state.nav)

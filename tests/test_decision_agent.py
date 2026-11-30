@@ -235,6 +235,30 @@ def test_prompt_versions_v2_states_neutral_weight_v1_unchanged(tmp_path, db):
     assert "Mandate" not in v1._system() and v1._system().startswith("You are the decision agent")
 
 
+
+def test_v3_states_turnover_exemption_and_flags_initial_deployment(tmp_path, db):
+    fake = FakeGemini()
+    cfg = DecisionConfig(prompt_version="decide-v3")
+    agent = DecisionAgent(db, llm(tmp_path, fake), cfg)
+    system = agent._system()
+    assert "initial deployment of an all-cash" in system and "exempt" in system
+    assert "Mandate" in system and "0.060 of NAV per stock" in system  # v2 mandate kept: (1 - 0.10) / 15
+    ctx, *_ = agent.build_context("2026-08-03T21:00:00Z", agent.portfolio_at("2026-08-03T21:00:00Z"))
+    assert ctx["portfolio"]["initial_deployment"] is True
+    out = run_decisions(db, agent.llm, cfg, "2026-08-03", "2026-08-04", out_dir=tmp_path / "dec")
+    assert not any("turnover" in a for a in out[0]["adjustments"])  # day one funds in one step
+    ctx2, *_ = agent.build_context("2026-08-04T21:00:00Z", agent.portfolio_at("2026-08-04T21:00:00Z"))
+    assert ctx2["portfolio"]["initial_deployment"] is False
+
+
+def test_v1_v2_prompts_and_contexts_unchanged_by_v3(tmp_path, db):
+    for v in ("decide-v1", "decide-v2"):
+        agent = DecisionAgent(db, llm(tmp_path, FakeGemini()), DecisionConfig(prompt_version=v))
+        assert "initial deployment" not in agent._system()
+        ctx, *_ = agent.build_context("2026-08-03T21:00:00Z", agent.portfolio_at("2026-08-03T21:00:00Z"))
+        assert "initial_deployment" not in ctx["portfolio"]
+
+
 def test_evaluate_runs_benchmark_and_news_pairing(tmp_path, db):
     from src.evaluate_runs import evaluate, format_evaluation
     fake = FakeGemini()
@@ -260,8 +284,8 @@ def test_other_decision_model_gets_its_own_run(tmp_path, db):
     fake = FakeGemini()
     base = DecisionConfig()
     alt = DecisionConfig(model="gemini-3.8-flash")
-    assert base.run_name == "all-news-named-moderate-decide-v2"
-    assert alt.run_name == "all-news-named-moderate-decide-v2-gemini-3.8-flash"
+    assert base.run_name == "all-news-named-moderate-decide-v3"
+    assert alt.run_name == "all-news-named-moderate-decide-v3-gemini-3.8-flash"
     run_decisions(db, llm(tmp_path, fake), base, "2026-08-03", "2026-08-05", out_dir=tmp_path / "d")
     run_decisions(db, llm(tmp_path, fake), alt, "2026-08-03", "2026-08-05", out_dir=tmp_path / "d")
     with db.connect() as conn:
