@@ -8,10 +8,11 @@ from src.database import Database
 INGEST = ["init-db", "backfill", "update", "coverage", "fetch-caps"]
 LLM = ["run-day", "run-window", "run-range", "label-sample", "label-eval", "estimate-calls", "cache-stats",
        "decide", "audit-decisions", "evaluate-runs", "backtest", "baseline", "review-sample", "review-score", "dashboard"]
+PAPER = ["paper-trade", "paper-status"]
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("command",choices=INGEST+LLM)
+    p.add_argument("command",choices=INGEST+LLM+PAPER)
     p.add_argument("--start",default=None)
     p.add_argument("--end",default=None)
     p.add_argument("--date",help="run-day: UTC calendar day YYYY-MM-DD")
@@ -54,6 +55,11 @@ def main():
     p.add_argument("--write-manifest",nargs="?",const="data_manifest.md",default=None,
                    help="coverage: also write the measured table into data_manifest.md (or the given file)")
     p.add_argument("--if-missing",action="store_true",help="fetch-caps: do nothing if data/reference/shares_outstanding.csv exists")
+    p.add_argument("--submit",action="store_true",
+                   help="paper-trade: really submit orders to the Alpaca PAPER account (default: dry run, prints them)")
+    p.add_argument("--skip-refresh",action="store_true",
+                   help="paper-trade: do not fetch news/bars or run triage/extraction first")
+    p.add_argument("--min-trade",type=float,default=None,help="paper-trade: skip trades smaller than this many dollars")
     p.add_argument("--live",action="store_true",help="also require ingested_at <= window end")
     p.add_argument("--relevance-rate",type=float,default=0.5)
     p.add_argument("--articles-per-day",type=float,default=None)
@@ -63,6 +69,7 @@ def main():
     db=Database(Path(os.getenv("DATABASE_PATH","data/market_data.sqlite"))); db.initialize()
     if a.command=="init-db": print(f"Initialized {db.path}"); return
     if a.command in INGEST: return run_ingest(a, db)
+    if a.command in PAPER: return run_paper(a, db)
     return run_llm(a, db)
 
 def run_ingest(a, db):
@@ -91,6 +98,30 @@ def run_ingest(a, db):
             print(f"{kind}: seen={seen}, inserted={inserted}")
         except Exception as e:
             db.log_run(kind,started,datetime.now(timezone.utc).isoformat(),0,0,"failed",str(e)); raise
+
+def run_paper(a, db):
+    from dataclasses import replace
+    from src.paper_trading import (LIVE_RUN_TAG, MIN_TRADE_DOLLARS, AlpacaPaperClient, check_paper_url, refresh_inputs,
+                                   run_paper_day, status)
+    # Paper keys can differ from the market-data keys; ALPACA_PAPER_API_KEY/SECRET win if set.
+    key=os.getenv("ALPACA_PAPER_API_KEY") or os.getenv("ALPACA_API_KEY")
+    secret=os.getenv("ALPACA_PAPER_API_SECRET") or os.getenv("ALPACA_API_SECRET")
+    if not (key and secret): raise SystemExit("Set ALPACA_API_KEY/ALPACA_API_SECRET (or ALPACA_PAPER_API_*) in .env")
+    client=AlpacaPaperClient(key,secret,check_paper_url(os.getenv("ALPACA_TRADING_URL","https://paper-api.alpaca.markets")))
+    if a.command=="paper-status": status(client); return
+    if a.allow_test: raise SystemExit("paper-trade never trades test-split dates")
+    from src.alpaca_client import AlpacaClient
+    from src.llm_client import build_llm_client
+    llm=build_llm_client(load_llm_settings())
+    cfg=replace(decision_config(a),run_tag=LIVE_RUN_TAG)
+    refresh=None
+    if not a.skip_refresh:
+        s=load_settings()
+        data=AlpacaClient(s["api_key"],s["api_secret"],s["data_url"])
+        refresh=lambda day: refresh_inputs(db,llm,data,day,cfg.event_lookback_days,s["stock_feed"])
+    r=run_paper_day(db,llm,client,cfg,dry_run=not a.submit,min_trade=a.min_trade or MIN_TRADE_DOLLARS,refresh=refresh)
+    if not a.submit and r.get("status")=="dry_run": print("Dry run only. Add --submit to send these orders to the paper account.")
+    raise SystemExit(1 if r.get("status") in ("partial","failed") else 0)
 
 def run_fetch_caps(a):
     import os

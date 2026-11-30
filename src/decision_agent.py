@@ -79,6 +79,7 @@ class DecisionConfig:
     price_lookback: int = DECISION_PRICE_LOOKBACK_BARS
     guardrails: Optional[str] = None  # None = g1 for decide-v1..v3 (exact replay), g2 (every rule) after
     news_perturb: str = "none"  # robustness test: none | shuffle | contradict | duplicate (src/perturb.py)
+    run_tag: str = ""  # appended to run_name, e.g. "live" for Alpaca paper trading (src/paper_trading.py)
 
     def __post_init__(self):
         if self.news_perturb != "none" and self.news_perturb not in PERTURBATIONS:
@@ -102,6 +103,8 @@ class DecisionConfig:
         # model gets its own run (separate decision_log rows, thesis memory and export file).
         if self.model != DECISION_MODEL:
             parts.append(self.model)
+        if self.run_tag:
+            parts.append(self.run_tag)  # last, so backtest runs and live runs never share decision_log rows
         return "-".join(parts)
 
     @property
