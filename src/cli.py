@@ -2,12 +2,12 @@ import argparse, json, os
 from datetime import datetime, timezone, date
 from pathlib import Path
 from dotenv import load_dotenv
-from config import TICKERS, DATE_SPLITS, load_settings, load_llm_settings
+from config import BENCHMARK_TICKERS, TICKERS, DATE_SPLITS, load_settings, load_llm_settings
 from src.database import Database
 
 INGEST = ["init-db", "backfill", "update", "coverage"]
 LLM = ["run-day", "run-window", "run-range", "label-sample", "label-eval", "estimate-calls", "cache-stats",
-       "decide", "audit-decisions", "evaluate-runs", "backtest"]
+       "decide", "audit-decisions", "evaluate-runs", "backtest", "baseline"]
 
 def main():
     p=argparse.ArgumentParser()
@@ -35,6 +35,13 @@ def main():
     p.add_argument("--mark-through",default=None,help="backtest: keep marking the last portfolio to this date")
     p.add_argument("--decisions-dir",default="data/decisions",help="backtest: stored proposals (<run>.jsonl)")
     p.add_argument("--reconcile",action="store_true",help="backtest: compare NAVs with the paper tracker (needs decision_log)")
+    p.add_argument("--ci",action="store_true",
+                   help="backtest: bootstrap CIs per run, news minus no-news, and every agent run minus every baseline run")
+    p.add_argument("--samples-ci",type=int,default=None,help="backtest --ci: bootstrap resamples (default: config)")
+    p.add_argument("--block",type=int,default=None,help="backtest --ci: block length in sessions (default: config)")
+    p.add_argument("--baseline",action="append",default=None,choices=["spy","momentum","sentiment"],
+                   help="baseline: which baselines to generate (repeatable; default: all three)")
+    p.add_argument("--bars-only",action="store_true",help="backfill/update: fetch bars only (e.g. to add SPY), skip news")
     p.add_argument("--live",action="store_true",help="also require ingested_at <= window end")
     p.add_argument("--relevance-rate",type=float,default=0.5)
     p.add_argument("--articles-per-day",type=float,default=None)
@@ -56,8 +63,10 @@ def run_ingest(a, db):
     client=AlpacaClient(s["api_key"],s["api_secret"],s["data_url"])
     start=a.start or DATE_SPLITS["development"]["start"]
     end=date.today().isoformat() if a.command=="update" else (a.end or DATE_SPLITS["test"]["end"])
+    # SPY (BENCHMARK_TICKERS) gets bars only: it is a benchmark, not a news/decision ticker
     jobs=[("news",lambda:collect_news(db,client,TICKERS,start,end)),
-          ("bars",lambda:collect_bars(db,client,TICKERS,start,end,s["stock_feed"]))]
+          ("bars",lambda:collect_bars(db,client,TICKERS+BENCHMARK_TICKERS,start,end,s["stock_feed"]))]
+    if a.bars_only: jobs=jobs[1:]
     for kind,job in jobs:
         started=datetime.now(timezone.utc).isoformat()
         try:
@@ -85,6 +94,8 @@ def run_llm(a, db):
         print(format_evaluation(evaluate(db,a.run or [decision_config(a).run_name],a.start,a.end))); return
     if a.command=="backtest":
         return run_backtest(a, db)
+    if a.command=="baseline":
+        return run_baseline(a, db)
     from src.llm_client import ResponseCache, build_llm_client
     s=load_llm_settings()
     if a.command=="cache-stats":
@@ -135,8 +146,33 @@ def run_backtest(a, db):
             from src.evaluate_runs import nav_series
             recon[run]=reconcile(r,nav_series(db,run,a.start,a.end))
     print(format_results(results,recon))
+    if a.ci:
+        print(ci_report(results,a))
     print(f"\nDaily NAV written to {out_dir}/<run>.csv")
     raise SystemExit(1 if any(r["problems"] for r in results) else 0)
+
+def ci_report(results, a):
+    from src.backtester import news_pairs
+    from src.bootstrap import compare, format_cis, run_cis
+    kw={k:v for k,v in (("samples",a.samples_ci),("block",a.block)) if v}
+    per_run=[run_cis(r,**kw) for r in results if r["summary"]["days"]>=2]
+    by_run={r["run"]:r for r in results}
+    pairs=[(p["a"],p["b"]) for p in news_pairs(results)]
+    agents=[r for r in results if "-baseline-" not in r["run"]]
+    pairs+=[(x["run"],b["run"]) for x in agents for b in results if "-baseline-" in b["run"]]
+    comps=[c for c in (compare(by_run[x],by_run[y],**kw) for x,y in pairs) if c]
+    return format_cis(per_run,comps)
+
+def run_baseline(a, db):
+    from src.baselines import BASELINES, generate, write_jsonl
+    if not (a.start and a.end): raise SystemExit("baseline needs --start and --end (YYYY-MM-DD)")
+    universe,profile=a.universe or "all",a.profile or "moderate"
+    for name in a.baseline or list(BASELINES):
+        props=generate(db,name,a.start,a.end,universe=universe,profile=profile)
+        path=write_jsonl(props,Path(a.decisions_dir)/f"{props[0]['run']}.jsonl")
+        trades=sum(1 for p in props if not p["hold"])
+        print(f"{props[0]['run']}: {len(props)} proposals ({trades} rebalances) -> {path}")
+    print("Score them with: python -m src.cli backtest --run <agent run> --run <baseline run> ... --ci")
 
 def decision_config(a):
     from dataclasses import replace

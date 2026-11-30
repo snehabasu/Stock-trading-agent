@@ -278,7 +278,8 @@ def summarize(sim: dict) -> dict:
             "info_ratio": _mean(ex) * ANN / te if te else 0.0,
             "avg_invested": _mean([r["invested"] for r in days]),
             "avg_traded": _mean([r["traded"] for r in days]), "total_cost": sum(r["cost"] for r in days),
-            "holds": sum(1 for r in days if r["hold"] is True), "daily": ra, "dates": [r["date"] for r in days]}
+            "holds": sum(1 for r in days if r["hold"] is True), "daily": ra, "bench_daily": rb,
+            "dates": [r["date"] for r in days]}
 
 
 def paired(a: dict, b: dict) -> dict:
